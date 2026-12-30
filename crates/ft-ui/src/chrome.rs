@@ -11,16 +11,19 @@
 //! Sleeping tabs are dimmed with a moon mark (design 01);
 //! clicking one wakes it. The toolbar carries the RAM pill —
 //! real process-tree memory and the asleep count — a pin
-//! toggle for the active tab (pinned tabs never sleep) and the
-//! dark/light theme toggle, and the hamburger main menu
-//! (design 09). Right-clicking a tab opens its context menu:
-//! reload, duplicate, pin, sleep now, close, close others.
-//! Non-URL address text searches on the configured engine.
+//! toggle for the active tab (pinned tabs never sleep), the
+//! downloads button (badge while a download runs; its popover
+//! shows progress and cancel/open actions), the dark/light
+//! theme toggle, and the hamburger main menu (design 09).
+//! Right-clicking a tab opens its context menu: reload,
+//! duplicate, pin, sleep now, close, close others. Non-URL
+//! address text searches on the configured engine.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use ft_core::{
-    format_memory, resolve_input, AddressAction, Bookmark, InternalPage, SearchEngine, Suggestion,
-    SuggestionSource, Tab, TabId, Tabs, NEW_TAB_URL,
+    download_status_label, format_memory, resolve_input, AddressAction, Bookmark, DownloadRecord,
+    DownloadStatus, InternalPage, SearchEngine, Suggestion, SuggestionSource, Tab, TabId, Tabs,
+    NEW_TAB_URL,
 };
 
 use crate::theme::{self, Palette};
@@ -61,6 +64,16 @@ pub enum ChromeAction {
     SleepTab(TabId),
     /// Tab context menu: close every tab except that one.
     CloseOtherTabs(TabId),
+    /// Downloads popover: cancel the in-progress download
+    /// with this record id.
+    CancelDownload(i64),
+    /// Downloads popover: open the downloaded file.
+    OpenDownload(i64),
+    /// Downloads popover: show the file in its folder.
+    ShowDownloadInFolder(i64),
+    /// Downloads popover: remove the history row (the file
+    /// itself stays).
+    RemoveDownload(i64),
 }
 
 /// Profile data the chrome draws but does not own: the shell
@@ -97,6 +110,10 @@ pub struct ChromeData<'a> {
     pub sleepable: &'a [TabId],
     /// Version string for the main menu's About row.
     pub version: &'a str,
+    /// Downloads, newest first, for the toolbar popover. The
+    /// shell keeps the full history; the popover shows the
+    /// most recent few.
+    pub downloads: &'a [DownloadRecord],
 }
 
 /// Chrome-local state: what is being typed, and the hint shown
@@ -126,6 +143,10 @@ pub struct Chrome {
     /// opened the menu and must not dismiss it the same frame).
     tab_menu: Option<(TabId, Pos2, Rect)>,
     tab_menu_rect: Option<Rect>,
+    /// Downloads popover open, and where its button is.
+    downloads_open: bool,
+    downloads_anchor: Option<Rect>,
+    downloads_rect: Option<Rect>,
 }
 
 /// What the address bar shows for a tab URL. The New Tab page
@@ -156,7 +177,22 @@ impl Chrome {
             main_menu_rect: None,
             tab_menu: None,
             tab_menu_rect: None,
+            downloads_open: false,
+            downloads_anchor: None,
+            downloads_rect: None,
         }
+    }
+
+    /// Open the downloads popover (a download just started:
+    /// the user sees where it is going and can cancel it).
+    pub fn open_downloads(&mut self) {
+        self.downloads_open = true;
+        self.main_menu_open = false;
+        self.tab_menu = None;
+    }
+
+    pub fn downloads_open(&self) -> bool {
+        self.downloads_open
     }
 
     /// Follow engine address changes unless the user is typing.
@@ -213,6 +249,7 @@ impl Chrome {
             self.show_bookmarks_bar(ui, data.bookmarks, data.palette, &mut actions);
         }
         self.show_suggestions(ui, data.suggestions, data.palette, &mut actions);
+        self.show_downloads_popover(ui, data, &mut actions);
         self.show_main_menu(ui, data, &mut actions);
         self.show_tab_menu(ui, tabs, data, &mut actions);
         actions
@@ -225,6 +262,7 @@ impl Chrome {
     /// to the page underneath.
     pub fn overlay_open(&self) -> bool {
         self.main_menu_open
+            || self.downloads_open
             || self.tab_menu.is_some()
             || (self.address_focused
                 && !self.suggestions_dismissed
@@ -233,7 +271,146 @@ impl Chrome {
 
     pub fn close_menus(&mut self) {
         self.main_menu_open = false;
+        self.downloads_open = false;
         self.tab_menu = None;
+    }
+
+    /// Toolbar downloads button: arrow into a tray, teal badge
+    /// with the active count while downloads run. Clicking
+    /// toggles the popover.
+    fn show_downloads_button(&mut self, ui: &mut egui::Ui, data: &ChromeData<'_>) {
+        let palette = data.palette;
+        let active = data
+            .downloads
+            .iter()
+            .filter(|download| download.status.is_active())
+            .count();
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON_SIZE), Sense::click());
+        self.downloads_anchor = Some(rect);
+        let painter = ui.painter_at(rect);
+        if response.hovered() || self.downloads_open {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(theme::RADIUS_BUTTON),
+                palette.hover_bg,
+            );
+        }
+        let color = if active > 0 {
+            palette.accent_text
+        } else if response.hovered() {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+        let stroke = Stroke::new(1.8, color);
+        let c = rect.center();
+        // Arrow down into a tray.
+        painter.line_segment([c + Vec2::new(0.0, -8.0), c + Vec2::new(0.0, 3.0)], stroke);
+        painter.line_segment([c + Vec2::new(-4.5, -1.5), c + Vec2::new(0.0, 3.0)], stroke);
+        painter.line_segment([c + Vec2::new(4.5, -1.5), c + Vec2::new(0.0, 3.0)], stroke);
+        painter.line_segment([c + Vec2::new(-7.0, 6.0), c + Vec2::new(-7.0, 9.0)], stroke);
+        painter.line_segment([c + Vec2::new(-7.0, 9.0), c + Vec2::new(7.0, 9.0)], stroke);
+        painter.line_segment([c + Vec2::new(7.0, 6.0), c + Vec2::new(7.0, 9.0)], stroke);
+        if active > 0 {
+            let badge = Pos2::new(rect.max.x - 6.0, rect.min.y + 6.0);
+            painter.circle_filled(badge, 7.0, theme::TEAL);
+            painter.text(
+                badge,
+                Align2::CENTER_CENTER,
+                active.to_string(),
+                FontId::proportional(10.0),
+                Color32::WHITE,
+            );
+        }
+        if response.clicked() {
+            self.downloads_open = !self.downloads_open;
+            self.main_menu_open = false;
+            self.tab_menu = None;
+        }
+        response.on_hover_text(if active > 0 {
+            format!("Downloads — {active} in progress (Ctrl+J)")
+        } else {
+            "Downloads (Ctrl+J)".to_owned()
+        });
+    }
+
+    /// The downloads popover under the toolbar button: the
+    /// most recent downloads with progress, cancel while one
+    /// runs, open / show-in-folder once it lands, and a way
+    /// through to the full `about:downloads` page.
+    fn show_downloads_popover(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &ChromeData<'_>,
+        actions: &mut Vec<ChromeAction>,
+    ) {
+        if !self.downloads_open {
+            return;
+        }
+        let palette = data.palette;
+        let anchor = self.downloads_anchor.unwrap_or(Rect::NOTHING);
+        let pos = Pos2::new((anchor.max.x - 380.0).max(8.0), anchor.max.y + 6.0);
+        let mut chosen: Option<ChromeAction> = None;
+        let area = egui::Area::new(egui::Id::unique("ft-downloads-popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                let frame = egui::Frame::new()
+                    .fill(palette.tab_active_bg)
+                    .stroke(Stroke::new(1.0, palette.separator))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(10));
+                frame.show(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(
+                        egui::RichText::new("Downloads")
+                            .font(FontId::proportional(15.0))
+                            .color(palette.text),
+                    );
+                    ui.add_space(6.0);
+                    if data.downloads.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No downloads yet. Files you download will appear here.",
+                            )
+                            .font(theme::font_hint())
+                            .color(palette.text_muted),
+                        );
+                    }
+                    for download in data.downloads.iter().take(6) {
+                        if let Some(action) = download_row(ui, palette, download) {
+                            chosen = Some(action);
+                        }
+                        ui.add_space(6.0);
+                    }
+                    let rect = ui.available_rect_before_wrap();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(rect.min.x, rect.min.y),
+                            Pos2::new(rect.max.x, rect.min.y),
+                        ],
+                        Stroke::new(1.0, palette.separator),
+                    );
+                    ui.add_space(4.0);
+                    if menu_row(ui, palette, "See all downloads", "Ctrl+J", true, false) {
+                        chosen = Some(ChromeAction::OpenInternal(InternalPage::Downloads));
+                    }
+                });
+            });
+        self.downloads_rect = Some(area.response.rect);
+        if let Some(action) = chosen {
+            // Opening the full page closes the popover; row
+            // actions keep it up so progress stays visible.
+            if matches!(action, ChromeAction::OpenInternal(_)) {
+                self.downloads_open = false;
+            }
+            actions.push(action);
+            return;
+        }
+        if menu_dismissed(ui, self.downloads_rect, Some(anchor)) {
+            self.downloads_open = false;
+        }
     }
 
     /// The hamburger menu (design 09): New tab, History,
@@ -268,7 +445,7 @@ impl Chrome {
                     } else {
                         "Dark theme"
                     };
-                    let rows: [(&str, &str, bool, bool, ChromeAction); 8] = [
+                    let rows: [(&str, &str, bool, bool, ChromeAction); 9] = [
                         ("New tab", "Ctrl+T", true, false, ChromeAction::NewTab),
                         (
                             "History",
@@ -283,6 +460,13 @@ impl Chrome {
                             true,
                             false,
                             ChromeAction::OpenInternal(InternalPage::Bookmarks),
+                        ),
+                        (
+                            "Downloads",
+                            "Ctrl+J",
+                            true,
+                            false,
+                            ChromeAction::OpenInternal(InternalPage::Downloads),
                         ),
                         (
                             "Sleep inactive tabs now",
@@ -610,6 +794,7 @@ impl Chrome {
                     if data.show_ram_pill {
                         ram_pill(ui, palette, data.ram_bytes, data.asleep_count);
                     }
+                    self.show_downloads_button(ui, data);
                     if pin_button(ui, palette, tab.pinned) {
                         actions.push(ChromeAction::TogglePin);
                     }
@@ -637,6 +822,7 @@ impl Chrome {
                     }
                     if response.clicked() {
                         self.main_menu_open = !self.main_menu_open;
+                        self.downloads_open = false;
                         self.tab_menu = None;
                     }
                     response.on_hover_text("Menu");
@@ -675,13 +861,13 @@ impl Chrome {
             palette.address_bg
         };
         // Reserve room for the RAM pill (when shown) and the
-        // pin/theme/menu buttons after the address bar.
+        // downloads/pin/theme/menu buttons after the address bar.
         let pill = if data.show_ram_pill {
             theme::RAM_PILL_WIDTH + 6.0
         } else {
             0.0
         };
-        let reserved = pill + theme::ICON_BUTTON_SIZE * 3.0 + 24.0;
+        let reserved = pill + theme::ICON_BUTTON_SIZE * 4.0 + 24.0;
         let width = (ui.available_width() - reserved).max(120.0);
         let frame = egui::Frame::new()
             .fill(bg)
@@ -815,6 +1001,102 @@ impl Chrome {
         });
         self.address_rect = Some(frame_response.response.rect);
     }
+}
+
+/// One popover download row: filename, state line, progress
+/// bar while it runs, and the actions that fit its state —
+/// Cancel in progress; Open / Folder when complete; Remove
+/// (history only) once finished.
+fn download_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    download: &DownloadRecord,
+) -> Option<ChromeAction> {
+    let mut chosen = None;
+    let frame = egui::Frame::new()
+        .fill(palette.address_bg)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 9));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 150.0).max(140.0));
+                ui.label(
+                    egui::RichText::new(truncate(&download.filename, 42))
+                        .font(FontId::proportional(13.5))
+                        .color(palette.text),
+                )
+                .on_hover_text(&download.path);
+                ui.label(
+                    egui::RichText::new(download_status_label(download))
+                        .font(theme::font_hint())
+                        .color(if download.status.is_active() {
+                            palette.accent_text
+                        } else {
+                            palette.text_muted
+                        }),
+                );
+            });
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match download.status {
+                    DownloadStatus::InProgress => {
+                        if small_action_button(ui, palette, "Cancel") {
+                            chosen = Some(ChromeAction::CancelDownload(download.id));
+                        }
+                    }
+                    DownloadStatus::Complete => {
+                        if small_action_button(ui, palette, "Folder") {
+                            chosen = Some(ChromeAction::ShowDownloadInFolder(download.id));
+                        }
+                        if small_action_button(ui, palette, "Open") {
+                            chosen = Some(ChromeAction::OpenDownload(download.id));
+                        }
+                    }
+                    DownloadStatus::Cancelled | DownloadStatus::Interrupted => {
+                        if small_action_button(ui, palette, "Remove") {
+                            chosen = Some(ChromeAction::RemoveDownload(download.id));
+                        }
+                        if small_action_button(ui, palette, "Folder") {
+                            chosen = Some(ChromeAction::ShowDownloadInFolder(download.id));
+                        }
+                    }
+                },
+            );
+        });
+        if download.status.is_active() {
+            ui.add_space(6.0);
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 5.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(2), palette.hover_bg);
+            // Unknown total: a quiet full-width tint rather
+            // than an invented fraction.
+            let fraction = download
+                .percent()
+                .map(|percent| f32::from(percent) / 100.0)
+                .unwrap_or(0.35);
+            let filled = Rect::from_min_size(
+                rect.min,
+                Vec2::new((rect.width() * fraction).max(6.0), rect.height()),
+            );
+            painter.rect_filled(filled, CornerRadius::same(2), theme::TEAL);
+        }
+    });
+    chosen
+}
+
+/// A quiet text button for download rows.
+fn small_action_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> bool {
+    let button = egui::Button::new(
+        egui::RichText::new(label)
+            .font(FontId::proportional(12.5))
+            .color(palette.accent_text),
+    )
+    .fill(palette.tab_active_bg)
+    .corner_radius(CornerRadius::same(8))
+    .min_size(Vec2::new(58.0, 28.0));
+    ui.add(button).clicked()
 }
 
 /// One menu row: label left, shortcut right, teal for the

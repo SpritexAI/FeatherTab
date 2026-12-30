@@ -1,7 +1,8 @@
 //! The native screens behind the design files 08–11: Settings,
-//! History and Bookmarks pages (drawn in the page area like the
-//! New Tab page, no CEF browser), plus the find bar and the
-//! permission prompt that float over a web page (design 09).
+//! History, Bookmarks and Downloads pages (drawn in the page
+//! area like the New Tab page, no CEF browser), plus the find
+//! bar and the permission prompt that float over a web page
+//! (design 09).
 //!
 //! Every screen is a pure view: the shell supplies profile data
 //! and executes the actions returned. Decisions (grouping,
@@ -9,8 +10,9 @@
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use ft_core::{
-    bookmark_folders, display_host, filter_bookmarks, format_clock, format_memory, group_history,
-    Bookmark, HistoryEntry, SearchEngine, Settings,
+    bookmark_folders, display_host, download_status_label, filter_bookmarks, filter_downloads,
+    format_clock, format_memory, group_history, Bookmark, DownloadRecord, DownloadStatus,
+    HistoryEntry, SearchEngine, Settings,
 };
 
 use crate::theme::{self, Palette};
@@ -1063,6 +1065,273 @@ impl Default for BookmarksPage {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ----------------------------------------------------------------
+// Downloads (about:downloads)
+// ----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadsAction {
+    /// Cancel the in-progress download with this record id.
+    Cancel(i64),
+    /// Open the downloaded file with its default app.
+    Open(i64),
+    /// Show the file in its folder.
+    ShowInFolder(i64),
+    /// Remove the history row; the file itself stays.
+    Remove(i64),
+    /// Clear finished history (in-progress rows stay).
+    ClearFinished,
+}
+
+pub struct DownloadsData<'a> {
+    pub palette: Palette,
+    /// Download history, newest first (live rows included).
+    pub downloads: &'a [DownloadRecord],
+    /// Where downloads land, shown under the title.
+    pub download_dir: &'a str,
+}
+
+pub struct DownloadsPage {
+    search_id: egui::Id,
+    query: String,
+    confirm_clear: bool,
+}
+
+impl DownloadsPage {
+    pub fn new() -> Self {
+        Self {
+            search_id: egui::Id::unique("ft-downloads-search"),
+            query: String::new(),
+            confirm_clear: false,
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        data: &DownloadsData<'_>,
+    ) -> Vec<DownloadsAction> {
+        let palette = data.palette;
+        let column = page_column(ui, rect, palette);
+        let painter = ui.painter_at(column);
+        page_title(
+            &painter,
+            palette,
+            column.min.x,
+            column.min.y + 18.0,
+            "Downloads",
+        );
+        painter.text(
+            Pos2::new(column.min.x, column.min.y + 44.0),
+            Align2::LEFT_CENTER,
+            format!("Saving to {}", data.download_dir),
+            theme::font_hint(),
+            palette.text_muted,
+        );
+
+        let mut actions = Vec::new();
+        let body = Rect::from_min_max(Pos2::new(column.min.x, column.min.y + 66.0), column.max);
+        let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        body_ui.horizontal(|ui| {
+            let search_width = (body.width() - 220.0).max(240.0);
+            search_field(
+                ui,
+                palette,
+                self.search_id,
+                &mut self.query,
+                "Search downloads",
+                search_width,
+            );
+            let has_finished = data
+                .downloads
+                .iter()
+                .any(|download| !download.status.is_active());
+            let label = if self.confirm_clear {
+                "Confirm clear"
+            } else {
+                "Clear finished"
+            };
+            let button = egui::Button::new(
+                egui::RichText::new(label)
+                    .font(FontId::proportional(13.5))
+                    .color(if self.confirm_clear {
+                        Color32::WHITE
+                    } else if has_finished {
+                        palette.text
+                    } else {
+                        palette.text_disabled
+                    }),
+            )
+            .fill(if self.confirm_clear {
+                Color32::from_rgb(0xb0, 0x3a, 0x2e)
+            } else {
+                palette.address_bg
+            })
+            .corner_radius(CornerRadius::same(20))
+            .min_size(Vec2::new(170.0, 40.0));
+            if ui.add_enabled(has_finished, button).clicked() {
+                if self.confirm_clear {
+                    actions.push(DownloadsAction::ClearFinished);
+                    self.confirm_clear = false;
+                } else {
+                    self.confirm_clear = true;
+                }
+            }
+        });
+        body_ui.add_space(18.0);
+
+        let visible = filter_downloads(data.downloads, &self.query);
+        if visible.is_empty() {
+            body_ui.label(
+                egui::RichText::new(if data.downloads.is_empty() {
+                    "No downloads yet. Files you download will appear here."
+                } else {
+                    "No downloads match that search."
+                })
+                .font(FontId::proportional(14.5))
+                .color(palette.text_muted),
+            );
+            return actions;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("ft-downloads-scroll")
+            .show(&mut body_ui, |ui| {
+                for download in &visible {
+                    if let Some(action) = download_page_row(ui, palette, download) {
+                        actions.push(action);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+        actions
+    }
+}
+
+impl Default for DownloadsPage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One full-width download row on the Downloads page.
+fn download_page_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    download: &DownloadRecord,
+) -> Option<DownloadsAction> {
+    let mut chosen = None;
+    let frame = egui::Frame::new()
+        .fill(palette.card_bg)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(16, 12));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            // File tile: teal while running or complete, muted
+            // once cancelled/interrupted.
+            let (tile, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+            let painter = ui.painter_at(tile);
+            painter.rect_filled(
+                tile,
+                CornerRadius::same(10),
+                if download.status.is_active() || download.status == DownloadStatus::Complete {
+                    theme::TEAL.gamma_multiply(0.8)
+                } else {
+                    palette.hover_bg
+                },
+            );
+            let c = tile.center();
+            let stroke = Stroke::new(1.8, Color32::WHITE);
+            painter.line_segment([c + Vec2::new(0.0, -8.0), c + Vec2::new(0.0, 3.0)], stroke);
+            painter.line_segment([c + Vec2::new(-4.5, -1.5), c + Vec2::new(0.0, 3.0)], stroke);
+            painter.line_segment([c + Vec2::new(4.5, -1.5), c + Vec2::new(0.0, 3.0)], stroke);
+            painter.line_segment([c + Vec2::new(-7.0, 8.0), c + Vec2::new(7.0, 8.0)], stroke);
+
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 290.0).max(200.0));
+                ui.label(
+                    egui::RichText::new(truncate(&download.filename, 64))
+                        .font(FontId::proportional(15.0))
+                        .color(palette.text),
+                )
+                .on_hover_text(&download.path);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {}",
+                        download_status_label(download),
+                        display_host(&download.url)
+                    ))
+                    .font(theme::font_hint())
+                    .color(if download.status.is_active() {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    }),
+                );
+            });
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match download.status {
+                    DownloadStatus::InProgress => {
+                        if page_action_button(ui, palette, "Cancel") {
+                            chosen = Some(DownloadsAction::Cancel(download.id));
+                        }
+                    }
+                    DownloadStatus::Complete => {
+                        if page_action_button(ui, palette, "Remove") {
+                            chosen = Some(DownloadsAction::Remove(download.id));
+                        }
+                        if page_action_button(ui, palette, "Show in folder") {
+                            chosen = Some(DownloadsAction::ShowInFolder(download.id));
+                        }
+                        if page_action_button(ui, palette, "Open") {
+                            chosen = Some(DownloadsAction::Open(download.id));
+                        }
+                    }
+                    DownloadStatus::Cancelled | DownloadStatus::Interrupted => {
+                        if page_action_button(ui, palette, "Remove") {
+                            chosen = Some(DownloadsAction::Remove(download.id));
+                        }
+                        if page_action_button(ui, palette, "Show in folder") {
+                            chosen = Some(DownloadsAction::ShowInFolder(download.id));
+                        }
+                    }
+                },
+            );
+        });
+        if download.status.is_active() {
+            ui.add_space(8.0);
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(3), palette.hover_bg);
+            let fraction = download
+                .percent()
+                .map(|percent| f32::from(percent) / 100.0)
+                .unwrap_or(0.35);
+            let filled = Rect::from_min_size(
+                rect.min,
+                Vec2::new((rect.width() * fraction).max(8.0), rect.height()),
+            );
+            painter.rect_filled(filled, CornerRadius::same(3), theme::TEAL);
+        }
+    });
+    chosen
+}
+
+/// A quiet text button for Downloads page rows.
+fn page_action_button(ui: &mut egui::Ui, palette: Palette, label: &str) -> bool {
+    let button = egui::Button::new(
+        egui::RichText::new(label)
+            .font(FontId::proportional(13.0))
+            .color(palette.accent_text),
+    )
+    .fill(palette.address_bg)
+    .corner_radius(CornerRadius::same(9))
+    .min_size(Vec2::new(76.0, 32.0));
+    ui.add(button).clicked()
 }
 
 // ----------------------------------------------------------------
