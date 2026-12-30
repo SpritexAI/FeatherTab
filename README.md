@@ -68,7 +68,8 @@ set in Inter.
 - [x] **Feasibility spike** — egui window with a real CEF page embedded
       under a native toolbar (X11). Result: CEF renders off-screen
       into an egui texture; see [SPIKE.md](SPIKE.md)
-- [ ] Core shell — window, tab bar, address bar, navigation (in progress)
+- [x] Core shell — window, tab bar, address bar, navigation, one real tab
+- [ ] Multi-tab — open, close, switch; one CEF browser per tab (in progress)
 - [ ] `ft-core` — history, bookmarks, settings, persistence, tests
 - [ ] Tab sleep — suspend/resume, real RAM measurement, toolbar pill
 - [ ] New Tab page and remaining screens
@@ -96,7 +97,8 @@ feathertab/
 Early development. There is no release yet. The spike proved CEF
 off-screen rendering into an egui texture (see [SPIKE.md](SPIKE.md));
 the core shell — one real browsing session with tab bar, address bar
-and navigation — is being built on that. Star the repo to follow
+and navigation — is built on that, and multi-tab (Ctrl+T/W/Tab, one
+CEF browser per tab) is the current step. Star the repo to follow
 along; issues and discussion are welcome, especially from people who
 also keep too many tabs open.
 

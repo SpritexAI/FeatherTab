@@ -43,6 +43,9 @@ pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x55, 0x5e, 0x70);
 pub const TAB_STRIP_HEIGHT: f32 = 40.0;
 pub const TOOLBAR_HEIGHT: f32 = 46.0;
 pub const TAB_WIDTH: f32 = 248.0;
+/// Tabs shrink to this floor as more open; below it the strip
+/// would need scrolling overflow (a later step).
+pub const TAB_MIN_WIDTH: f32 = 76.0;
 pub const TAB_HEIGHT: f32 = 34.0;
 pub const ADDRESS_HEIGHT: f32 = 34.0;
 pub const ICON_BUTTON_SIZE: f32 = 32.0;

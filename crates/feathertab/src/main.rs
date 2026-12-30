@@ -1,10 +1,17 @@
-//! FeatherTab binary: the core shell.
+//! FeatherTab binary: the shell.
 //!
-//! One window, one tab, end to end: dark egui chrome (`ft-ui`)
-//! over a CEF page rendered off-screen into a texture
-//! (`ft-engine`), with tab state in `ft-core`. Multi-tab, tab
-//! sleep, history and the New Tab page are later steps in
-//! REQUIREMENT.md — this shell is the session they build on.
+//! One window, many tabs: dark egui chrome (`ft-ui`) over CEF
+//! pages rendered off-screen into a texture (`ft-engine`, one
+//! browser per tab), with tab state in `ft-core`. Inactive tabs
+//! keep their page and history and are hidden from CEF so they
+//! stop painting; tab sleep, history and the New Tab page are
+//! later steps in REQUIREMENT.md. Until the New Tab page lands, a
+//! new tab is `about:blank` with an empty, focused address bar.
+//! Closing the last tab opens a fresh one; the window stays open.
+//!
+//! Shortcuts: Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab /
+//! Ctrl+Shift+Tab cycle, Ctrl+1…8 jump, Ctrl+9 last tab,
+//! Ctrl+L address bar, Ctrl+R / F5 reload.
 //!
 //! Environment variables (testing and packaging hooks, not user
 //! settings):
@@ -13,17 +20,20 @@
 //! - `CEF_PATH` — CEF resources directory override
 //! - `FEATHERTAB_IGNORE_CERT_ERRORS=1` — test proxies only; never
 //!   a default, never for real browsing
-//! - `FEATHERTAB_MARKER=/path` — write a file once the page has
-//!   loaded and painted (screenshot timing in tests)
+//! - `FEATHERTAB_MARKER=/path` — rewrite a state file whenever
+//!   the tab set / active tab / load state changes (screenshot
+//!   timing in tests)
 
 use std::path::PathBuf;
 
-use ft_core::Tabs;
-use ft_engine::{Engine, EngineConfig, EngineEvent, Modifiers, MouseButton};
+use ft_core::{TabId, Tabs};
+use ft_engine::{BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton};
 use ft_ui::{theme, Chrome, ChromeAction};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const START_URL: &str = "https://example.com/";
+/// A fresh tab until the New Tab page step replaces it.
+const NEW_TAB_URL: &str = "about:blank";
 
 struct Shell {
     engine: Engine,
@@ -32,15 +42,18 @@ struct Shell {
     parent_xid: Option<u64>,
     frames: u32,
     last_size: Option<(i32, i32)>,
+    /// The visible tab's page. Dropped on every tab switch so a
+    /// stale page can never show under another tab's title; the
+    /// engine re-hands the newly shown tab's stored frame.
     texture: Option<egui::TextureHandle>,
     page_focused: bool,
     /// Buttons whose press was forwarded to the page. Their
     /// release must be forwarded too, wherever the pointer is,
     /// or CEF keeps believing the button is held.
     page_buttons_down: [bool; 3],
-    loaded: bool,
-    marker_written: bool,
-    start_url: String,
+    /// Last frame's paint stats, for the marker file.
+    last_paint: (u64, usize),
+    last_marker_key: String,
 }
 
 impl Shell {
@@ -64,75 +77,196 @@ impl Shell {
             texture: None,
             page_focused: true,
             page_buttons_down: [false; 3],
-            loaded: false,
-            marker_written: false,
-            start_url,
+            last_paint: (0, 0),
+            last_marker_key: String::new(),
+        }
+    }
+
+    fn active_browser(&self) -> BrowserId {
+        BrowserId(self.tabs.active().id.0)
+    }
+
+    fn sync_window_title(&self, ctx: &egui::Context) {
+        let title = self.tabs.active().display_title();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+            "{title} — FeatherTab"
+        )));
+    }
+
+    /// The active tab just changed (switch, open, close): hide
+    /// every other browser, show the new one, and point the
+    /// chrome at it. `focus_address` for fresh tabs, where the
+    /// user is about to type; otherwise the page gets the keys.
+    fn after_active_changed(&mut self, ctx: &egui::Context, focus_address: bool) {
+        let active_id = self.tabs.active().id;
+        let others: Vec<TabId> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|id| *id != active_id)
+            .collect();
+        for id in others {
+            self.engine.hide_browser(BrowserId(id.0));
+        }
+        self.engine.show_browser(BrowserId(active_id.0));
+        self.texture = None;
+        self.page_buttons_down = [false; 3];
+        self.chrome
+            .force_sync_address(&self.tabs.active().url.clone());
+        if focus_address {
+            self.chrome.request_focus_address();
+            self.page_focused = false;
+        } else {
+            self.chrome.surrender_address_focus(ctx);
+            self.page_focused = true;
+        }
+        self.sync_window_title(ctx);
+    }
+
+    fn open_new_tab(&mut self, ctx: &egui::Context, url: &str, background: bool) {
+        if background {
+            let id = self.tabs.open_background(url);
+            eprintln!("[feathertab] opened background tab {} ({url})", id.0);
+            return;
+        }
+        let id = self.tabs.open(url);
+        eprintln!("[feathertab] opened tab {} ({url})", id.0);
+        self.after_active_changed(ctx, url == NEW_TAB_URL);
+    }
+
+    fn close_tab(&mut self, ctx: &egui::Context, id: TabId) {
+        let was_active = id == self.tabs.active().id;
+        let Some(outcome) = self.tabs.close_by_id(id, NEW_TAB_URL) else {
+            return;
+        };
+        self.engine.close_browser(BrowserId(outcome.closed_id.0));
+        eprintln!(
+            "[feathertab] closed tab {}{}",
+            outcome.closed_id.0,
+            if outcome.replacement_id.is_some() {
+                " (last tab; fresh tab opened)"
+            } else {
+                ""
+            }
+        );
+        if was_active {
+            self.after_active_changed(ctx, outcome.replacement_id.is_some());
+        }
+    }
+
+    fn activate_tab(&mut self, ctx: &egui::Context, id: TabId) {
+        if id != self.tabs.active().id && self.tabs.activate_by_id(id) {
+            self.after_active_changed(ctx, false);
         }
     }
 
     fn drain_engine_events(&mut self, ctx: &egui::Context) {
         for event in self.engine.poll_events() {
-            match event {
-                EngineEvent::BrowserCreated => {
-                    eprintln!("[feathertab] browser created");
+            let id = TabId(event.browser.0);
+            let is_active = id == self.tabs.active().id;
+            match event.kind {
+                EngineEventKind::BrowserCreated => {
+                    eprintln!("[feathertab] browser created for tab {}", id.0);
                 }
-                EngineEvent::TitleChanged(title) => {
-                    self.tabs.on_title_changed(title);
-                    let title = self.tabs.active().display_title().to_owned();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                        "{title} — FeatherTab"
-                    )));
+                EngineEventKind::BrowserClosed => {
+                    eprintln!("[feathertab] browser closed for tab {}", id.0);
                 }
-                EngineEvent::AddressChanged(url) => {
-                    self.tabs.on_address_changed(url);
+                EngineEventKind::TitleChanged(title) => {
+                    self.tabs.on_title_changed(id, title);
+                    if is_active {
+                        self.sync_window_title(ctx);
+                    }
                 }
-                EngineEvent::FaviconUrlsChanged(_) => {
-                    // Placeholder favicon for now (ft-ui).
+                EngineEventKind::AddressChanged(url) => {
+                    self.tabs.on_address_changed(id, url);
                 }
-                EngineEvent::LoadingChanged {
+                EngineEventKind::FaviconUrlsChanged(urls) => {
+                    self.tabs.on_favicon_urls_changed(id, urls);
+                }
+                EngineEventKind::LoadingChanged {
                     loading,
                     can_go_back,
                     can_go_forward,
                 } => {
                     self.tabs
-                        .on_loading_changed(loading, can_go_back, can_go_forward);
+                        .on_loading_changed(id, loading, can_go_back, can_go_forward);
                 }
-                EngineEvent::LoadEnded { http_status } => {
-                    eprintln!("[feathertab] load ended, HTTP {http_status}");
-                    self.loaded = true;
+                EngineEventKind::LoadEnded { http_status } => {
+                    eprintln!("[feathertab] tab {} load ended, HTTP {http_status}", id.0);
                 }
-                EngineEvent::LoadError { code, url } => {
-                    eprintln!("[feathertab] load error {code}: {url}");
+                EngineEventKind::LoadError { code, url } => {
+                    eprintln!("[feathertab] tab {} load error {code}: {url}", id.0);
                 }
-                EngineEvent::PopupBlocked { url } => {
-                    eprintln!("[feathertab] popup blocked (single tab): {url}");
+                EngineEventKind::PopupRequested { url, background } => {
+                    // The CEF popup was refused; the URL opens as
+                    // a tab instead (no window.opener link).
+                    let url = if url.is_empty() {
+                        NEW_TAB_URL.to_owned()
+                    } else {
+                        url
+                    };
+                    eprintln!(
+                        "[feathertab] popup from tab {} -> {} tab: {url}",
+                        id.0,
+                        if background { "background" } else { "new" }
+                    );
+                    self.open_new_tab(ctx, &url, background);
                 }
             }
         }
         self.chrome.sync_address(&self.tabs.active().url.clone());
     }
 
-    fn run_chrome_actions(&mut self, actions: Vec<ChromeAction>) {
+    fn run_chrome_actions(&mut self, ctx: &egui::Context, actions: Vec<ChromeAction>) {
         for action in actions {
+            let active = self.active_browser();
             match action {
-                ChromeAction::Back => self.engine.go_back(),
-                ChromeAction::Forward => self.engine.go_forward(),
-                ChromeAction::Reload => self.engine.reload(),
-                ChromeAction::Stop => self.engine.stop_load(),
+                ChromeAction::Back => self.engine.go_back(active),
+                ChromeAction::Forward => self.engine.go_forward(active),
+                ChromeAction::Reload => self.engine.reload(active),
+                ChromeAction::Stop => self.engine.stop_load(active),
                 ChromeAction::Navigate(url) => {
-                    self.loaded = false;
                     self.page_focused = true;
-                    self.engine.navigate(&url);
-                    self.engine.set_focus(true);
+                    self.engine.navigate(active, &url);
+                    self.engine.set_focus(active, true);
                 }
+                ChromeAction::NewTab => self.open_new_tab(ctx, NEW_TAB_URL, false),
+                ChromeAction::ActivateTab(id) => self.activate_tab(ctx, id),
+                ChromeAction::CloseTab(id) => self.close_tab(ctx, id),
             }
         }
     }
 
+    /// Create browsers for tabs that do not have one yet (the
+    /// first tab, new tabs, popup tabs, the fresh replacement).
+    /// Waits for the window to map first, like the core shell.
+    fn ensure_browsers(&mut self, size: (i32, i32)) {
+        if self.frames <= 15 {
+            return;
+        }
+        let active_id = self.tabs.active().id;
+        let pending: Vec<(TabId, String)> = self
+            .tabs
+            .iter()
+            .filter(|tab| !self.engine.has_browser(BrowserId(tab.id.0)))
+            .map(|tab| (tab.id, tab.url.clone()))
+            .collect();
+        for (id, url) in pending {
+            self.engine.create_browser(
+                BrowserId(id.0),
+                self.parent_xid.unwrap_or(0),
+                size,
+                &url,
+                id != active_id,
+            );
+        }
+    }
+
     fn upload_frame(&mut self, ctx: &egui::Context) {
-        let Some(frame) = self.engine.take_frame() else {
+        let Some(frame) = self.engine.take_frame(self.active_browser()) else {
             return;
         };
+        self.last_paint = (frame.paint_count, frame.non_white_pixels);
         let image =
             egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
         match &mut self.texture {
@@ -142,28 +276,52 @@ impl Shell {
                     Some(ctx.load_texture("ft-page", image, egui::TextureOptions::LINEAR));
             }
         }
-        if self.loaded && frame.non_white_pixels > 0 && !self.marker_written {
-            self.marker_written = true;
-            if let Ok(path) = std::env::var("FEATHERTAB_MARKER") {
-                let _ = std::fs::write(
-                    path,
-                    format!(
-                        "painted paints={} non_white={} url={} title={}\n",
-                        frame.paint_count,
-                        frame.non_white_pixels,
-                        self.tabs.active().url,
-                        self.tabs.active().display_title(),
-                    ),
-                );
-            }
+    }
+
+    /// Test hook: keep `FEATHERTAB_MARKER` describing the current
+    /// tab state, rewritten whenever that state changes.
+    fn write_marker(&mut self) {
+        let Ok(path) = std::env::var("FEATHERTAB_MARKER") else {
+            return;
+        };
+        let active = self.tabs.active();
+        let key = format!(
+            "tabs={} active={} loading={} painted={} url={} title={}",
+            self.tabs.len(),
+            self.tabs.active_index(),
+            active.loading,
+            self.texture.is_some() && self.last_paint.1 > 0,
+            active.url,
+            active.display_title(),
+        );
+        if key != self.last_marker_key {
+            self.last_marker_key = key.clone();
+            let _ = std::fs::write(
+                path,
+                format!(
+                    "{key} paints={} non_white={}\n",
+                    self.last_paint.0, self.last_paint.1
+                ),
+            );
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // Read modifiers off the key events themselves; the
         // frame-level modifier state can lag a fast chord.
-        let (ctrl_l, ctrl_r, f5) = ctx.input(|i| {
-            let mut found = (false, false, false);
+        #[derive(Clone, Copy)]
+        enum Shortcut {
+            NewTab,
+            CloseTab,
+            CycleNext,
+            CyclePrev,
+            Jump(usize),
+            JumpLast,
+            FocusAddress,
+            Reload,
+        }
+        let shortcuts: Vec<Shortcut> = ctx.input(|i| {
+            let mut found = Vec::new();
             for event in &i.events {
                 if let egui::Event::Key {
                     key,
@@ -172,26 +330,80 @@ impl Shell {
                     ..
                 } = event
                 {
-                    match key {
-                        egui::Key::L if modifiers.ctrl => found.0 = true,
-                        egui::Key::R if modifiers.ctrl => found.1 = true,
-                        egui::Key::F5 => found.2 = true,
-                        _ => {}
+                    let shortcut = match key {
+                        egui::Key::T if modifiers.ctrl => Some(Shortcut::NewTab),
+                        egui::Key::W if modifiers.ctrl => Some(Shortcut::CloseTab),
+                        egui::Key::Tab if modifiers.ctrl && modifiers.shift => {
+                            Some(Shortcut::CyclePrev)
+                        }
+                        egui::Key::Tab if modifiers.ctrl => Some(Shortcut::CycleNext),
+                        egui::Key::L if modifiers.ctrl => Some(Shortcut::FocusAddress),
+                        egui::Key::R if modifiers.ctrl => Some(Shortcut::Reload),
+                        egui::Key::F5 => Some(Shortcut::Reload),
+                        egui::Key::Num1 if modifiers.ctrl => Some(Shortcut::Jump(0)),
+                        egui::Key::Num2 if modifiers.ctrl => Some(Shortcut::Jump(1)),
+                        egui::Key::Num3 if modifiers.ctrl => Some(Shortcut::Jump(2)),
+                        egui::Key::Num4 if modifiers.ctrl => Some(Shortcut::Jump(3)),
+                        egui::Key::Num5 if modifiers.ctrl => Some(Shortcut::Jump(4)),
+                        egui::Key::Num6 if modifiers.ctrl => Some(Shortcut::Jump(5)),
+                        egui::Key::Num7 if modifiers.ctrl => Some(Shortcut::Jump(6)),
+                        egui::Key::Num8 if modifiers.ctrl => Some(Shortcut::Jump(7)),
+                        egui::Key::Num9 if modifiers.ctrl => Some(Shortcut::JumpLast),
+                        _ => None,
+                    };
+                    if let Some(shortcut) = shortcut {
+                        found.push(shortcut);
                     }
                 }
             }
             found
         });
-        if ctrl_l {
-            self.chrome.request_focus_address();
-            self.page_focused = false;
-        }
-        if ctrl_r || f5 {
-            self.engine.reload();
+        for shortcut in shortcuts {
+            match shortcut {
+                Shortcut::NewTab => self.open_new_tab(ctx, NEW_TAB_URL, false),
+                Shortcut::CloseTab => {
+                    let id = self.tabs.active().id;
+                    self.close_tab(ctx, id);
+                }
+                Shortcut::CycleNext => {
+                    let before = self.tabs.active().id;
+                    self.tabs.cycle_next();
+                    if self.tabs.active().id != before {
+                        self.after_active_changed(ctx, false);
+                    }
+                }
+                Shortcut::CyclePrev => {
+                    let before = self.tabs.active().id;
+                    self.tabs.cycle_prev();
+                    if self.tabs.active().id != before {
+                        self.after_active_changed(ctx, false);
+                    }
+                }
+                Shortcut::Jump(index) => {
+                    let before = self.tabs.active().id;
+                    self.tabs.activate(index);
+                    if self.tabs.active().id != before {
+                        self.after_active_changed(ctx, false);
+                    }
+                }
+                Shortcut::JumpLast => {
+                    let before = self.tabs.active().id;
+                    self.tabs.activate(self.tabs.len() - 1);
+                    if self.tabs.active().id != before {
+                        self.after_active_changed(ctx, false);
+                    }
+                }
+                Shortcut::FocusAddress => {
+                    self.chrome.request_focus_address();
+                    self.page_focused = false;
+                }
+                Shortcut::Reload => self.engine.reload(self.active_browser()),
+            }
         }
     }
 
     fn forward_input(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let active = self.active_browser();
         let ppp = ui.ctx().pixels_per_point();
         let modifiers = modifiers_of(ui);
         let to_view = |pos: egui::Pos2| {
@@ -213,7 +425,7 @@ impl Shell {
                 .input(|i| i.pointer.interact_pos())
                 .is_some_and(|pos| rect.contains(pos));
             self.page_focused = on_page;
-            self.engine.set_focus(on_page);
+            self.engine.set_focus(active, on_page);
         }
         if self.chrome.address_focused() {
             self.page_focused = false;
@@ -221,7 +433,7 @@ impl Shell {
 
         if let Some(pos) = response.hover_pos() {
             let (x, y) = to_view(pos);
-            self.engine.mouse_move(x, y, modifiers);
+            self.engine.mouse_move(active, x, y, modifiers);
         }
         for (index, (button, engine_button)) in [
             (egui::PointerButton::Primary, MouseButton::Left),
@@ -248,7 +460,7 @@ impl Shell {
                     };
                     self.page_buttons_down[index] = true;
                     self.engine
-                        .mouse_click(x, y, engine_button, false, clicks, modifiers);
+                        .mouse_click(active, x, y, engine_button, false, clicks, modifiers);
                 }
             }
             if ui.input(|i| i.pointer.button_released(button)) && self.page_buttons_down[index] {
@@ -265,7 +477,7 @@ impl Shell {
                 );
                 let (x, y) = to_view(clamped);
                 self.engine
-                    .mouse_click(x, y, engine_button, true, 1, modifiers);
+                    .mouse_click(active, x, y, engine_button, true, 1, modifiers);
             }
         }
         if response.hovered() {
@@ -274,6 +486,7 @@ impl Shell {
                 if let Some(pos) = response.hover_pos() {
                     let (x, y) = to_view(pos);
                     self.engine.mouse_wheel(
+                        active,
                         x,
                         y,
                         (scroll.x * ppp) as i32,
@@ -290,6 +503,7 @@ impl Shell {
     }
 
     fn forward_keyboard(&mut self, ui: &egui::Ui, modifiers: Modifiers) {
+        let active = self.active_browser();
         let events = ui.input(|i| i.events.clone());
         for event in events {
             match event {
@@ -298,7 +512,7 @@ impl Shell {
                     // with them held is not typing.
                     if !modifiers.control && !modifiers.alt && !modifiers.meta {
                         for ch in text.chars() {
-                            self.engine.key_char(ch, modifiers);
+                            self.engine.key_char(active, ch, modifiers);
                         }
                     }
                 }
@@ -309,7 +523,25 @@ impl Shell {
                     ..
                 } => {
                     // Shell shortcuts are not page input.
-                    if key_modifiers.ctrl && matches!(key, egui::Key::L | egui::Key::R) {
+                    if key_modifiers.ctrl
+                        && matches!(
+                            key,
+                            egui::Key::L
+                                | egui::Key::R
+                                | egui::Key::T
+                                | egui::Key::W
+                                | egui::Key::Tab
+                                | egui::Key::Num1
+                                | egui::Key::Num2
+                                | egui::Key::Num3
+                                | egui::Key::Num4
+                                | egui::Key::Num5
+                                | egui::Key::Num6
+                                | egui::Key::Num7
+                                | egui::Key::Num8
+                                | egui::Key::Num9
+                        )
+                    {
                         continue;
                     }
                     let modifiers = Modifiers {
@@ -320,7 +552,7 @@ impl Shell {
                         ..modifiers
                     };
                     if let Some(code) = windows_key_code(key) {
-                        self.engine.key_raw(code, pressed, modifiers);
+                        self.engine.key_raw(active, code, pressed, modifiers);
                     }
                 }
                 _ => {}
@@ -335,13 +567,11 @@ impl eframe::App for Shell {
         self.engine.pump();
         self.drain_engine_events(&ctx);
         self.handle_shortcuts(&ctx);
-        self.upload_frame(&ctx);
         // CEF callbacks arrive on CEF threads; poll every frame.
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
-        let tab = self.tabs.active().clone();
-        let actions = self.chrome.show(ui, &tab);
-        self.run_chrome_actions(actions);
+        let actions = self.chrome.show(ui, &self.tabs);
+        self.run_chrome_actions(&ctx, actions);
 
         let rect = ui.available_rect_before_wrap();
         let ppp = ctx.pixels_per_point();
@@ -351,17 +581,15 @@ impl eframe::App for Shell {
         );
 
         self.frames += 1;
-        if !self.engine.browser_started() {
-            // Let the window map before creating the browser.
-            if self.frames > 15 {
-                self.engine
-                    .create_browser(self.parent_xid.unwrap_or(0), size, &self.start_url);
-                self.last_size = Some(size);
+        self.ensure_browsers(size);
+        if self.last_size != Some(size) {
+            if self.last_size.is_some() {
+                self.engine.resize_all(size);
             }
-        } else if self.last_size != Some(size) {
-            self.engine.resize(size);
             self.last_size = Some(size);
         }
+        self.upload_frame(&ctx);
+        self.write_marker();
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
@@ -372,7 +600,7 @@ impl eframe::App for Shell {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
-        } else {
+        } else if self.tabs.active().url != NEW_TAB_URL {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
