@@ -711,8 +711,9 @@ impl Engine {
 /// CEF requires every browser to be closed before shutdown, so
 /// this asks the browser to close (forced — the window is already
 /// gone), pumps the message loop until `on_before_close` reports
-/// the browser closed, and only then shuts CEF down. The wait is
-/// bounded so a stuck browser cannot hang process exit forever.
+/// the browser closed, and only then shuts CEF down. There is no
+/// timeout fallback: shutting CEF down with a live browser is
+/// exactly the crash this ordering exists to prevent.
 pub fn shutdown() {
     let browser = browser_slot().lock().unwrap().clone();
     if let Some(browser) = browser {
@@ -720,15 +721,9 @@ pub fn shutdown() {
             eprintln!("[ft-engine] closing browser");
             host.close_browser(1);
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst)
-            && std::time::Instant::now() < deadline
-        {
+        while !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
             do_message_loop_work();
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        if !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
-            eprintln!("[ft-engine] browser did not report close before shutdown");
         }
     }
     *browser_slot().lock().unwrap() = None;

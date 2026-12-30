@@ -21,6 +21,9 @@ pub enum ChromeAction {
 /// Chrome-local state: what is being typed, and the hint shown
 /// when typed text is not a URL.
 pub struct Chrome {
+    /// Created once, reused every frame: the address bar's
+    /// persistent egui identity for focus/selection state.
+    address_id: egui::Id,
     address_text: String,
     address_focused: bool,
     focus_address_requested: bool,
@@ -30,6 +33,7 @@ pub struct Chrome {
 impl Chrome {
     pub fn new(url: &str) -> Self {
         Self {
+            address_id: egui::Id::unique("ft-address-bar"),
             address_text: url.to_owned(),
             address_focused: false,
             focus_address_requested: false,
@@ -166,7 +170,7 @@ impl Chrome {
                 );
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.address_text)
-                        .id(egui::Id::unique("ft-address-bar"))
+                        .id(self.address_id)
                         .frame(egui::Frame::NONE)
                         .font(theme::font_address())
                         .text_color(theme::TEXT)
@@ -177,7 +181,7 @@ impl Chrome {
                     response.request_focus();
                     // Select the whole address, like every browser:
                     // Ctrl+L then typing replaces it.
-                    let id = egui::Id::unique("ft-address-bar");
+                    let id = self.address_id;
                     if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
                         let end = egui::text::CCursor::new(self.address_text.chars().count());
                         state
