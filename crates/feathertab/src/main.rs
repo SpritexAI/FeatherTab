@@ -16,14 +16,25 @@
 //! the native New Tab page (`about:newtab`): greeting, search
 //! on the configured engine, shortcuts from bookmarks and
 //! most-visited history, recent pages, and the Tab sleep card.
-//! It has no CEF browser — no renderer RAM — until it navigates
-//! somewhere real. Non-URL address-bar text searches too.
-//! Closing the last tab opens a fresh New Tab page; the window
-//! stays open.
+//! Settings (`about:settings`), History (`about:history`) and
+//! Bookmarks (`about:bookmarks`) are native pages too, reached
+//! from the hamburger menu, the tab context menu, or by typing
+//! the address. Native pages have no CEF browser — no renderer
+//! RAM — until they navigate somewhere real. Non-URL
+//! address-bar text searches. Closing the last tab opens a
+//! fresh New Tab page; the window stays open.
+//!
+//! The Settings page edits the profile live: tab-sleep switch,
+//! timeout and exemptions, RAM pill, search engine, theme, and
+//! clearing history. Ctrl+F finds in the page (CEF find, match
+//! count, Enter/Shift+Enter, Esc). Camera, microphone,
+//! geolocation, notification and other permission requests
+//! prompt with Allow/Block; dismissing grants nothing.
 //!
 //! Shortcuts: Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab /
 //! Ctrl+Shift+Tab cycle, Ctrl+1…8 jump, Ctrl+9 last tab,
 //! Ctrl+L address bar, Ctrl+R / F5 reload, Ctrl+D bookmark,
+//! Ctrl+F find, Ctrl+H history, Ctrl+Shift+O bookmarks,
 //! Ctrl+Shift+S sleep inactive tabs now.
 //!
 //! Environment variables (testing and packaging hooks, not user
@@ -49,16 +60,36 @@
 //!   the tab set / active tab / load state changes (screenshot
 //!   timing in tests)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use ft_core::{
-    default_db_path, greeting_line, process_tree_rss_bytes, select_recent, select_shortcuts,
-    Bookmark, HistoryEntry, SearchEngine, Settings, Shortcut, Store, Suggestion, TabId, Tabs,
-    NEW_TAB_URL,
+    default_db_path, greeting_line, permission_prompt_text, process_tree_rss_bytes, select_recent,
+    select_shortcuts, Bookmark, HistoryEntry, InternalPage, PermissionKind, SearchEngine, Settings,
+    Shortcut, SleepPolicy, Store, Suggestion, TabId, Tabs, NEW_TAB_URL,
 };
-use ft_engine::{BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton};
-use ft_ui::{theme, Chrome, ChromeAction, ChromeData, NewTab, NewTabAction, NewTabData};
+use ft_engine::{
+    BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton, PermissionDecision,
+    PermissionKind as EnginePermissionKind,
+};
+use ft_ui::{
+    show_permission_prompt, theme, BookmarksAction, BookmarksData, BookmarksPage, Chrome,
+    ChromeAction, ChromeData, FindAction, FindBar, HistoryAction, HistoryData, HistoryPage, NewTab,
+    NewTabAction, NewTabData, PermissionAction, SettingsAction, SettingsData, SettingsPage,
+};
+
+/// Shown in the main menu and Settings → About.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A permission prompt waiting for the user's answer. Prompts
+/// queue per tab and show when their tab is active; dismissing
+/// one grants nothing.
+struct PendingPrompt {
+    tab: TabId,
+    request_id: u64,
+    heading: String,
+    body: String,
+}
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 struct Shell {
@@ -84,10 +115,11 @@ struct Shell {
     /// Recent pages for the Continue card, refreshed with
     /// `shortcuts`.
     recent: Vec<HistoryEntry>,
-    /// Inactivity before an inactive tab sleeps, in seconds:
-    /// `FEATHERTAB_SLEEP_AFTER_SECS` when set (testing), else
-    /// the profile's `sleep_timeout_minutes` (default 30 min).
-    sleep_after_secs: u64,
+    /// `FEATHERTAB_SLEEP_AFTER_SECS` testing override for the
+    /// sleep timeout, when set (0 disables automatic sleep).
+    /// Otherwise the profile's `sleep_timeout_minutes` rules,
+    /// editable live on the Settings page.
+    sleep_after_override: Option<u64>,
     /// Monotonic start; tab-sleep clock seconds are elapsed
     /// time since here, immune to wall-clock changes.
     started: std::time::Instant,
@@ -104,18 +136,27 @@ struct Shell {
     /// changes and no address callback fires — still counts
     /// once, at load end.
     recorded_this_load: HashMap<TabId, bool>,
-    /// Tabs whose first page came from the New Tab page: Back
-    /// past the start of the CEF history returns there, the
-    /// way other browsers treat their new tab page. (The New
-    /// Tab page has no CEF browser, so it cannot be a real
-    /// history entry.)
-    back_to_new_tab: HashSet<TabId>,
-    /// After going Back to the New Tab page, where Forward
+    /// Tabs whose first page came from a native page: Back past
+    /// the start of the CEF history returns to that page's URL,
+    /// the way other browsers treat their new tab page. (Native
+    /// pages have no CEF browser, so they cannot be real
+    /// history entries.)
+    back_to_internal: HashMap<TabId, String>,
+    /// After going Back to a native page, where Forward
     /// returns to.
-    forward_from_new_tab: HashMap<TabId, String>,
+    forward_from_internal: HashMap<TabId, String>,
     tabs: Tabs,
     chrome: Chrome,
     new_tab: NewTab,
+    settings_page: SettingsPage,
+    history_page: HistoryPage,
+    bookmarks_page: BookmarksPage,
+    /// History rows for the History page, refreshed on entry,
+    /// on search, and after history changes.
+    history_entries: Vec<HistoryEntry>,
+    history_query: String,
+    find_bar: FindBar,
+    permission_queue: VecDeque<PendingPrompt>,
     parent_xid: Option<u64>,
     frames: u32,
     last_size: Option<(i32, i32)>,
@@ -204,28 +245,38 @@ impl Shell {
             }
             None => (Vec::new(), Vec::new()),
         };
-        let sleep_after_secs = std::env::var("FEATHERTAB_SLEEP_AFTER_SECS")
+        let sleep_after_override = std::env::var("FEATHERTAB_SLEEP_AFTER_SECS")
             .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or_else(|| u64::from(settings.sleep_timeout_minutes) * 60);
-        // A parsed 0 is preserved above: it disables automatic
-        // sleep (ft-core treats a zero timeout that way). Only
-        // an absent or unparseable override falls back.
-        if sleep_after_secs == 0 {
-            eprintln!(
-                "[feathertab] automatic tab sleep disabled (Ctrl+Shift+S still sleeps inactive tabs)"
-            );
-        } else {
-            eprintln!(
-                "[feathertab] tab sleep after {sleep_after_secs}s inactive (Ctrl+Shift+S sleeps now)"
-            );
+            .and_then(|value| value.parse::<u64>().ok());
+        // A parsed 0 is preserved: it disables automatic sleep
+        // (ft-core treats a zero timeout that way). Only an
+        // absent or unparseable override falls back to the
+        // profile setting.
+        match sleep_after_override {
+            Some(0) => eprintln!(
+                "[feathertab] automatic tab sleep disabled by override (manual sleep still works)"
+            ),
+            Some(secs) => eprintln!(
+                "[feathertab] tab sleep after {secs}s inactive (override; Ctrl+Shift+S sleeps now)"
+            ),
+            None if !settings.sleep_enabled => eprintln!(
+                "[feathertab] automatic tab sleep off in settings (manual sleep still works)"
+            ),
+            None => eprintln!(
+                "[feathertab] tab sleep after {} min inactive (Ctrl+Shift+S sleeps now)",
+                settings.sleep_timeout_minutes
+            ),
         }
         let mut tabs = Tabs::new(start_url.clone());
         tabs.note_activity(0);
         for url in &start_urls {
             tabs.open_background(url.clone());
         }
-        let start_is_new_tab = start_url == NEW_TAB_URL;
+        let start_is_internal = InternalPage::from_url(&start_url).is_some();
+        let history_entries = store
+            .as_ref()
+            .and_then(|store| store.history(500).ok())
+            .unwrap_or_default();
         Self {
             engine,
             store,
@@ -235,22 +286,29 @@ impl Shell {
             search_engine,
             shortcuts,
             recent,
-            sleep_after_secs,
+            sleep_after_override,
             started: std::time::Instant::now(),
             ram_bytes: None,
             last_ram_sample: None,
             last_recorded: HashMap::new(),
             recorded_this_load: HashMap::new(),
-            back_to_new_tab: HashSet::new(),
-            forward_from_new_tab: HashMap::new(),
+            back_to_internal: HashMap::new(),
+            forward_from_internal: HashMap::new(),
             tabs,
             chrome: Chrome::new(&start_url),
             new_tab: NewTab::new(),
+            settings_page: SettingsPage::new(),
+            history_page: HistoryPage::new(),
+            bookmarks_page: BookmarksPage::new(),
+            history_entries,
+            history_query: String::new(),
+            find_bar: FindBar::new(),
+            permission_queue: VecDeque::new(),
             parent_xid,
             frames: 0,
             last_size: None,
             texture: None,
-            page_focused: !start_is_new_tab,
+            page_focused: !start_is_internal,
             page_buttons_down: [false; 3],
             browser_retry_at: HashMap::new(),
             last_paint: (0, 0),
@@ -302,17 +360,28 @@ impl Shell {
         self.page_buttons_down = [false; 3];
         self.chrome
             .force_sync_address(&self.tabs.active().url.clone());
-        if self.tabs.active().is_new_tab() {
-            self.chrome.surrender_address_focus(ctx);
-            self.new_tab.request_focus();
-            self.page_focused = false;
-            self.refresh_new_tab_data();
-        } else if focus_address {
-            self.chrome.request_focus_address();
-            self.page_focused = false;
-        } else {
-            self.chrome.surrender_address_focus(ctx);
-            self.page_focused = true;
+        self.chrome.close_menus();
+        self.close_find_bar();
+        match self.tabs.active().internal_page() {
+            Some(InternalPage::NewTab) => {
+                self.chrome.surrender_address_focus(ctx);
+                self.new_tab.request_focus();
+                self.page_focused = false;
+                self.refresh_new_tab_data();
+            }
+            Some(_) => {
+                self.chrome.surrender_address_focus(ctx);
+                self.page_focused = false;
+                self.refresh_history_entries();
+            }
+            None if focus_address => {
+                self.chrome.request_focus_address();
+                self.page_focused = false;
+            }
+            None => {
+                self.chrome.surrender_address_focus(ctx);
+                self.page_focused = true;
+            }
         }
         self.sync_window_title(ctx);
     }
@@ -335,10 +404,12 @@ impl Shell {
         };
         self.engine.close_browser(BrowserId(outcome.closed_id.0));
         self.browser_retry_at.remove(&outcome.closed_id);
-        self.back_to_new_tab.remove(&outcome.closed_id);
-        self.forward_from_new_tab.remove(&outcome.closed_id);
+        self.back_to_internal.remove(&outcome.closed_id);
+        self.forward_from_internal.remove(&outcome.closed_id);
         self.last_recorded.remove(&outcome.closed_id);
         self.recorded_this_load.remove(&outcome.closed_id);
+        self.permission_queue
+            .retain(|prompt| prompt.tab != outcome.closed_id);
         eprintln!(
             "[feathertab] closed tab {}{}",
             outcome.closed_id.0,
@@ -364,13 +435,27 @@ impl Shell {
         self.started.elapsed().as_secs()
     }
 
-    /// Put tabs to sleep: model first (it refuses the active,
-    /// pinned, audible and loading tabs), then close the CEF
-    /// browser of each tab that actually slept. That close is
-    /// where the RAM goes back.
+    /// The live tab-sleep policy: Settings page values, with
+    /// the testing timeout override when one was given.
+    fn sleep_policy(&self) -> SleepPolicy {
+        SleepPolicy {
+            enabled: self.settings.sleep_enabled,
+            timeout_secs: self
+                .sleep_after_override
+                .unwrap_or_else(|| u64::from(self.settings.sleep_timeout_minutes) * 60),
+            never_sleep_pinned: self.settings.never_sleep_pinned,
+            never_sleep_audio: self.settings.never_sleep_audio,
+        }
+    }
+
+    /// Put tabs to sleep: model first (it refuses the active
+    /// tab and whatever the policy exempts), then close the
+    /// CEF browser of each tab that actually slept. That close
+    /// is where the RAM goes back.
     fn sleep_tabs(&mut self, ids: Vec<TabId>) {
+        let policy = self.sleep_policy();
         for id in ids {
-            if self.tabs.sleep_tab(id) {
+            if self.tabs.sleep_tab_with_policy(id, policy) {
                 self.engine.close_browser(BrowserId(id.0));
                 self.browser_retry_at.remove(&id);
                 let url = self
@@ -387,17 +472,23 @@ impl Shell {
     /// Checked every frame; the decision is a cheap scan and
     /// the clock only moves once a second.
     fn check_tab_sleep(&mut self) {
+        let policy = self.sleep_policy();
         let due = self
             .tabs
-            .sleep_candidates(self.now_secs(), self.sleep_after_secs);
+            .sleep_candidates_with_policy(self.now_secs(), policy);
         if !due.is_empty() {
             self.sleep_tabs(due);
         }
     }
 
-    /// Ctrl+Shift+S: sleep every inactive tab now.
+    /// Ctrl+Shift+S / main menu: sleep every inactive tab now.
+    /// Manual sleep ignores the automatic switch and timeout,
+    /// but keeps the pinned/audio exemptions from Settings.
     fn sleep_inactive_now(&mut self) {
-        let ids = self.tabs.sleep_inactive(self.now_secs());
+        let policy = self.sleep_policy();
+        let ids = self
+            .tabs
+            .sleep_inactive_with_policy(self.now_secs(), policy);
         // sleep_inactive already marked them asleep in the
         // model; close their browsers directly.
         for id in ids {
@@ -405,6 +496,36 @@ impl Shell {
             self.browser_retry_at.remove(&id);
             eprintln!("[feathertab] tab {} asleep (manual)", id.0);
         }
+    }
+
+    /// Tab context menu "Sleep this tab now". Sleeping the
+    /// active tab switches to a neighbour first — the window
+    /// always shows a live tab.
+    fn sleep_tab_now(&mut self, ctx: &egui::Context, id: TabId) {
+        let policy = self.sleep_policy();
+        if !self.tabs.can_sleep_manually(id, policy) {
+            eprintln!("[feathertab] tab {} cannot sleep now", id.0);
+            return;
+        }
+        if id == self.tabs.active().id {
+            let index = self.tabs.active_index();
+            let neighbour = if index + 1 < self.tabs.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            self.tabs.activate(neighbour);
+            self.after_active_changed(ctx, false);
+        }
+        self.sleep_tabs(vec![id]);
+    }
+
+    fn can_sleep_inactive(&self) -> bool {
+        let policy = self.sleep_policy();
+        let active = self.tabs.active().id;
+        self.tabs
+            .iter()
+            .any(|tab| tab.id != active && self.tabs.can_sleep(tab.id, policy))
     }
 
     /// Refresh the RAM pill sample about once a second. The
@@ -528,6 +649,47 @@ impl Shell {
                     );
                     self.open_new_tab(ctx, &url, background);
                 }
+                EngineEventKind::FindResult { count, active, .. } => {
+                    if is_active {
+                        self.find_bar.on_result(count, active);
+                    }
+                }
+                EngineEventKind::PermissionRequested(request) => {
+                    let kinds: Vec<PermissionKind> = request
+                        .kinds
+                        .iter()
+                        .map(|kind| match kind {
+                            EnginePermissionKind::Camera => PermissionKind::Camera,
+                            EnginePermissionKind::Microphone => PermissionKind::Microphone,
+                            EnginePermissionKind::Geolocation => PermissionKind::Geolocation,
+                            EnginePermissionKind::Notifications => PermissionKind::Notifications,
+                            EnginePermissionKind::Other(label) => {
+                                PermissionKind::Other(label.clone())
+                            }
+                        })
+                        .collect();
+                    let (heading, body) = permission_prompt_text(&request.origin, &kinds);
+                    eprintln!(
+                        "[feathertab] permission request {} from {}: {body}",
+                        request.request_id, request.origin
+                    );
+                    if !self
+                        .permission_queue
+                        .iter()
+                        .any(|prompt| prompt.request_id == request.request_id)
+                    {
+                        self.permission_queue.push_back(PendingPrompt {
+                            tab: id,
+                            request_id: request.request_id,
+                            heading,
+                            body,
+                        });
+                    }
+                }
+                EngineEventKind::PermissionDismissed { request_id } => {
+                    self.permission_queue
+                        .retain(|prompt| prompt.request_id != request_id);
+                }
             }
         }
         if had_events {
@@ -538,42 +700,53 @@ impl Shell {
         self.chrome.sync_address(&self.tabs.active().url.clone());
     }
 
-    /// Navigate the active tab. A New Tab page has no CEF
+    /// Navigate the active tab. A native page has no CEF
     /// browser yet, so navigation points the tab model at the
     /// target and `ensure_browsers` creates the browser there
     /// this frame; an ordinary tab navigates in place. Going
-    /// to `about:newtab` closes the browser and shows the
-    /// native page again.
+    /// to a native page (`about:settings` and friends) closes
+    /// the browser and shows the native page instead.
     fn navigate_active(&mut self, ctx: &egui::Context, url: &str) {
         let active_id = self.tabs.active().id;
-        if url == NEW_TAB_URL {
+        if let Some(page) = InternalPage::from_url(url) {
             self.engine.close_browser(BrowserId(active_id.0));
             self.browser_retry_at.remove(&active_id);
+            self.close_find_bar();
             let tab = self.tabs.active_mut();
-            tab.url = NEW_TAB_URL.to_owned();
+            tab.url = page.url().to_owned();
             tab.title.clear();
             tab.favicon_urls.clear();
             tab.loading = false;
             tab.can_go_back = false;
             tab.can_go_forward = false;
+            tab.asleep = false;
             self.texture = None;
             self.page_focused = false;
-            self.chrome.force_sync_address(NEW_TAB_URL);
+            self.chrome.force_sync_address(page.url());
             self.chrome.surrender_address_focus(ctx);
-            self.new_tab.request_focus();
-            self.refresh_new_tab_data();
+            if page == InternalPage::NewTab {
+                self.new_tab.request_focus();
+                self.refresh_new_tab_data();
+            } else {
+                self.new_tab.surrender_focus(ctx);
+                self.refresh_history_entries();
+            }
             self.sync_window_title(ctx);
-            eprintln!("[feathertab] tab {} -> New Tab page", active_id.0);
+            eprintln!("[feathertab] tab {} -> {}", active_id.0, page.url());
             return;
         }
-        if self.tabs.active().is_new_tab() {
-            self.back_to_new_tab.insert(active_id);
-            self.forward_from_new_tab.remove(&active_id);
+        if self.tabs.active().is_internal_page() {
+            // Back past the start of the CEF history returns to
+            // this native page.
+            let internal_url = self.tabs.active().url.clone();
+            self.back_to_internal.insert(active_id, internal_url);
+            self.forward_from_internal.remove(&active_id);
         }
         if self.tabs.active().asleep {
             self.tabs.wake(active_id, self.now_secs());
         }
-        if self.engine.has_browser(BrowserId(active_id.0)) && !self.tabs.active().is_new_tab() {
+        if self.engine.has_browser(BrowserId(active_id.0)) && !self.tabs.active().is_internal_page()
+        {
             self.page_focused = true;
             self.engine.navigate(BrowserId(active_id.0), url);
             self.engine.set_focus(BrowserId(active_id.0), true);
@@ -596,24 +769,24 @@ impl Shell {
     }
 
     /// Back: the page's own history first; past its start, a
-    /// tab that came from the New Tab page returns there.
+    /// tab that came from a native page returns there.
     fn go_back(&mut self, ctx: &egui::Context) {
         let active_id = self.tabs.active().id;
         if self.tabs.active().can_go_back {
             self.engine.go_back(BrowserId(active_id.0));
-        } else if self.back_to_new_tab.remove(&active_id) {
+        } else if let Some(internal_url) = self.back_to_internal.remove(&active_id) {
             let url = self.tabs.active().url.clone();
-            self.forward_from_new_tab.insert(active_id, url);
-            self.navigate_active(ctx, NEW_TAB_URL);
+            self.forward_from_internal.insert(active_id, url);
+            self.navigate_active(ctx, &internal_url);
         }
     }
 
-    /// Forward: from the New Tab page back to the page Back
-    /// came from, otherwise the page's own history.
+    /// Forward: from a native page back to the page Back came
+    /// from, otherwise the page's own history.
     fn go_forward(&mut self, ctx: &egui::Context) {
         let active_id = self.tabs.active().id;
-        if self.tabs.active().is_new_tab() {
-            if let Some(url) = self.forward_from_new_tab.get(&active_id).cloned() {
+        if self.tabs.active().is_internal_page() {
+            if let Some(url) = self.forward_from_internal.get(&active_id).cloned() {
                 self.navigate_active(ctx, &url);
             }
         } else if self.tabs.active().can_go_forward {
@@ -625,7 +798,14 @@ impl Shell {
     /// palette, persist. The stored theme is respected on the
     /// next launch.
     fn toggle_theme(&mut self, ctx: &egui::Context) {
-        self.settings.theme = if self.palette.dark {
+        let next = if self.palette.dark { "light" } else { "dark" };
+        self.set_theme(ctx, next);
+    }
+
+    /// Apply and persist a theme by name (toggle, main menu,
+    /// Settings → Appearance all land here).
+    fn set_theme(&mut self, ctx: &egui::Context, name: &str) {
+        self.settings.theme = if name.eq_ignore_ascii_case("light") {
             "light".to_owned()
         } else {
             "dark".to_owned()
@@ -649,6 +829,208 @@ impl Shell {
             self.shortcuts = select_shortcuts(&self.bookmarks, &history, 8);
             self.recent = select_recent(&history, 3);
         }
+    }
+
+    /// Reload the History page rows for the current search.
+    fn refresh_history_entries(&mut self) {
+        if let Some(store) = &self.store {
+            self.history_entries = store
+                .search_history(&self.history_query, 500)
+                .unwrap_or_default();
+        }
+    }
+
+    fn history_count(&self) -> i64 {
+        self.store
+            .as_ref()
+            .and_then(|store| store.history_count().ok())
+            .unwrap_or(0)
+    }
+
+    fn clear_history(&mut self) {
+        if let Some(store) = &self.store {
+            match store.clear_history() {
+                Ok(()) => eprintln!("[feathertab] history cleared"),
+                Err(error) => eprintln!("[feathertab] clear history failed: {error}"),
+            }
+        }
+        self.refresh_history_entries();
+        self.refresh_new_tab_data();
+    }
+
+    /// Persist one settings change, logging failures instead of
+    /// failing the interaction: the live value already applied.
+    fn save_setting(&self, what: &str, result: Option<ft_core::StoreError>) {
+        if let Some(error) = result {
+            eprintln!("[feathertab] {what} save failed: {error}");
+        }
+    }
+
+    fn run_settings_actions(&mut self, ctx: &egui::Context, actions: Vec<SettingsAction>) {
+        for action in actions {
+            match action {
+                SettingsAction::SetSleepEnabled(enabled) => {
+                    self.settings.sleep_enabled = enabled;
+                    let result = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.set_sleep_enabled(enabled).err());
+                    self.save_setting("sleep_enabled", result);
+                    eprintln!("[feathertab] automatic tab sleep {enabled}");
+                }
+                SettingsAction::SetSleepTimeoutMinutes(minutes) => {
+                    self.settings.sleep_timeout_minutes = minutes.max(1);
+                    let result = self.store.as_ref().and_then(|store| {
+                        store
+                            .set_sleep_timeout_minutes(self.settings.sleep_timeout_minutes)
+                            .err()
+                    });
+                    self.save_setting("sleep_timeout_minutes", result);
+                }
+                SettingsAction::SetNeverSleepPinned(never) => {
+                    self.settings.never_sleep_pinned = never;
+                    let result = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.set_never_sleep_pinned(never).err());
+                    self.save_setting("never_sleep_pinned", result);
+                }
+                SettingsAction::SetNeverSleepAudio(never) => {
+                    self.settings.never_sleep_audio = never;
+                    let result = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.set_never_sleep_audio(never).err());
+                    self.save_setting("never_sleep_audio", result);
+                }
+                SettingsAction::SetShowRamPill(show) => {
+                    self.settings.show_ram_pill = show;
+                    let result = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.set_show_ram_pill(show).err());
+                    self.save_setting("show_ram_pill", result);
+                }
+                SettingsAction::SetSearchEngine(engine) => {
+                    self.search_engine = engine;
+                    self.settings.search_engine = engine.setting_name().to_owned();
+                    let result = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.set_search_engine(engine.setting_name()).err());
+                    self.save_setting("search_engine", result);
+                    eprintln!("[feathertab] search engine {}", engine.display_name());
+                }
+                SettingsAction::SetTheme(name) => self.set_theme(ctx, &name),
+                SettingsAction::ClearHistory => self.clear_history(),
+            }
+        }
+    }
+
+    fn run_history_actions(&mut self, ctx: &egui::Context, actions: Vec<HistoryAction>) {
+        for action in actions {
+            match action {
+                HistoryAction::Navigate(url) => self.navigate_active(ctx, &url),
+                HistoryAction::Delete(url) => {
+                    if let Some(store) = &self.store {
+                        let _ = store.delete_history(&url);
+                    }
+                    self.refresh_history_entries();
+                    self.refresh_new_tab_data();
+                }
+                HistoryAction::Clear => self.clear_history(),
+                HistoryAction::SearchChanged(query) => {
+                    self.history_query = query;
+                    self.refresh_history_entries();
+                }
+            }
+        }
+    }
+
+    fn run_bookmarks_actions(&mut self, ctx: &egui::Context, actions: Vec<BookmarksAction>) {
+        for action in actions {
+            match action {
+                BookmarksAction::Navigate(url) => self.navigate_active(ctx, &url),
+                BookmarksAction::Delete(id) => {
+                    if let Some(store) = &self.store {
+                        let _ = store.delete_bookmark(id);
+                    }
+                    self.refresh_bookmarks();
+                }
+                BookmarksAction::Rename(id, title) => {
+                    if let Some(store) = &self.store {
+                        let _ = store.rename_bookmark(id, &title);
+                    }
+                    self.refresh_bookmarks();
+                }
+            }
+        }
+    }
+
+    fn refresh_bookmarks(&mut self) {
+        if let Some(store) = &self.store {
+            self.bookmarks = store.bookmarks().unwrap_or_default();
+        }
+        self.refresh_new_tab_data();
+    }
+
+    /// Close the find bar and clear CEF's match highlight.
+    fn close_find_bar(&mut self) {
+        if self.find_bar.open {
+            self.find_bar.close();
+            self.engine.stop_finding(self.active_browser());
+        }
+    }
+
+    fn run_find_actions(&mut self, actions: Vec<FindAction>) {
+        for action in actions {
+            match action {
+                FindAction::Search {
+                    text,
+                    forward,
+                    find_next,
+                } => {
+                    if text.trim().is_empty() {
+                        self.engine.stop_finding(self.active_browser());
+                    } else {
+                        self.engine
+                            .find(self.active_browser(), &text, forward, find_next);
+                    }
+                }
+                FindAction::Close => {
+                    self.close_find_bar();
+                    self.page_focused = !self.tabs.active().is_internal_page();
+                }
+            }
+        }
+    }
+
+    /// The prompt to show now: the oldest queued request whose
+    /// tab is active. Background tabs' prompts wait their turn.
+    fn active_prompt(&self) -> Option<&PendingPrompt> {
+        let active = self.tabs.active().id;
+        self.permission_queue
+            .iter()
+            .find(|prompt| prompt.tab == active)
+    }
+
+    fn answer_prompt(&mut self, action: PermissionAction) {
+        let Some(prompt) = self.active_prompt() else {
+            return;
+        };
+        let request_id = prompt.request_id;
+        let decision = match action {
+            PermissionAction::Allow => PermissionDecision::Allow,
+            PermissionAction::Block => PermissionDecision::Block,
+            PermissionAction::Dismiss => PermissionDecision::Dismiss,
+        };
+        let answered = self.engine.respond_permission(request_id, decision);
+        eprintln!(
+            "[feathertab] permission request {request_id} {decision:?} (delivered: {answered})"
+        );
+        self.permission_queue
+            .retain(|prompt| prompt.request_id != request_id);
+        self.page_focused = !self.tabs.active().is_internal_page() && !self.find_bar.open;
     }
 
     fn run_new_tab_actions(&mut self, ctx: &egui::Context, actions: Vec<NewTabAction>) {
@@ -677,22 +1059,67 @@ impl Shell {
                 ChromeAction::ToggleBookmark => self.toggle_bookmark_current(),
                 ChromeAction::TogglePin => {
                     let id = self.tabs.active().id;
-                    if let Some(pinned) = self.tabs.toggle_pinned(id) {
+                    self.toggle_pin(id);
+                }
+                ChromeAction::OpenInternal(page) => {
+                    self.navigate_active(ctx, page.url());
+                }
+                ChromeAction::OpenAbout => {
+                    self.settings_page.show_about();
+                    self.navigate_active(ctx, InternalPage::Settings.url());
+                }
+                ChromeAction::SleepInactive => self.sleep_inactive_now(),
+                ChromeAction::ReloadTab(id) => {
+                    if self.tabs.get(id).is_some_and(|tab| !tab.asleep) {
+                        self.engine.reload(BrowserId(id.0));
+                    }
+                }
+                ChromeAction::DuplicateTab(id) => {
+                    if let Some(copy) = self.tabs.duplicate(id) {
+                        eprintln!("[feathertab] duplicated tab {} as {}", id.0, copy.0);
+                        self.after_active_changed(ctx, false);
+                    }
+                }
+                ChromeAction::TogglePinTab(id) => self.toggle_pin(id),
+                ChromeAction::SleepTab(id) => self.sleep_tab_now(ctx, id),
+                ChromeAction::CloseOtherTabs(keep) => {
+                    let closed = self.tabs.close_others(keep);
+                    for id in &closed {
+                        self.engine.close_browser(BrowserId(id.0));
+                        self.browser_retry_at.remove(id);
+                        self.back_to_internal.remove(id);
+                        self.forward_from_internal.remove(id);
+                        self.last_recorded.remove(id);
+                        self.recorded_this_load.remove(id);
+                    }
+                    self.permission_queue.retain(|prompt| prompt.tab == keep);
+                    if !closed.is_empty() {
                         eprintln!(
-                            "[feathertab] tab {} {}",
-                            id.0,
-                            if pinned { "pinned" } else { "unpinned" }
+                            "[feathertab] closed {} other tab(s), kept {}",
+                            closed.len(),
+                            keep.0
                         );
+                        self.after_active_changed(ctx, false);
                     }
                 }
             }
         }
     }
 
+    fn toggle_pin(&mut self, id: TabId) {
+        if let Some(pinned) = self.tabs.toggle_pinned(id) {
+            eprintln!(
+                "[feathertab] tab {} {}",
+                id.0,
+                if pinned { "pinned" } else { "unpinned" }
+            );
+        }
+    }
+
     /// Ctrl+D / star: toggle a bookmark for the active page.
     fn toggle_bookmark_current(&mut self) {
-        if self.tabs.active().is_new_tab() {
-            eprintln!("[feathertab] bookmark ignored: New Tab page");
+        if self.tabs.active().is_internal_page() {
+            eprintln!("[feathertab] bookmark ignored: native page");
             return;
         }
         let tab = self.tabs.active();
@@ -745,7 +1172,9 @@ impl Shell {
             .tabs
             .iter()
             .filter(|tab| {
-                !tab.asleep && !tab.is_new_tab() && !self.engine.has_browser(BrowserId(tab.id.0))
+                !tab.asleep
+                    && !tab.is_internal_page()
+                    && !self.engine.has_browser(BrowserId(tab.id.0))
             })
             .map(|tab| (tab.id, tab.url.clone()))
             .collect();
@@ -801,7 +1230,7 @@ impl Shell {
             .and_then(|store| store.history_count().ok())
             .unwrap_or(0);
         let key = format!(
-            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} asleep={} ram_mb={} pinned={} search={} theme={} newtab={} shortcuts={} recent={} url={} title={}",
+            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} asleep={} ram_mb={} pinned={} search={} theme={} newtab={} shortcuts={} recent={} internal={:?} sleep_enabled={} never_pinned={} never_audio={} ram_pill={} find_open={} permissions={} url={} title={}",
             self.tabs.len(),
             self.tabs.active_index(),
             active.loading,
@@ -817,6 +1246,13 @@ impl Shell {
             active.is_new_tab(),
             self.shortcuts.len(),
             self.recent.len(),
+            active.internal_page(),
+            self.settings.sleep_enabled,
+            self.settings.never_sleep_pinned,
+            self.settings.never_sleep_audio,
+            self.settings.show_ram_pill,
+            self.find_bar.open,
+            self.permission_queue.len(),
             active.url,
             active.display_title(),
         );
@@ -847,6 +1283,8 @@ impl Shell {
             Reload,
             ToggleBookmark,
             SleepInactive,
+            Find,
+            OpenInternal(InternalPage),
         }
         let shortcuts: Vec<Shortcut> = ctx.input(|i| {
             let mut found = Vec::new();
@@ -870,6 +1308,16 @@ impl Shell {
                         egui::Key::D if modifiers.ctrl => Some(Shortcut::ToggleBookmark),
                         egui::Key::S if modifiers.ctrl && modifiers.shift => {
                             Some(Shortcut::SleepInactive)
+                        }
+                        egui::Key::F if modifiers.ctrl => Some(Shortcut::Find),
+                        egui::Key::H if modifiers.ctrl => {
+                            Some(Shortcut::OpenInternal(InternalPage::History))
+                        }
+                        egui::Key::O if modifiers.ctrl && modifiers.shift => {
+                            Some(Shortcut::OpenInternal(InternalPage::Bookmarks))
+                        }
+                        egui::Key::Comma if modifiers.ctrl => {
+                            Some(Shortcut::OpenInternal(InternalPage::Settings))
                         }
                         egui::Key::F5 => Some(Shortcut::Reload),
                         egui::Key::Num1 if modifiers.ctrl => Some(Shortcut::Jump(0)),
@@ -930,17 +1378,29 @@ impl Shell {
                     self.page_focused = false;
                 }
                 Shortcut::Reload => {
-                    if !self.tabs.active().is_new_tab() {
+                    if !self.tabs.active().is_internal_page() {
                         self.engine.reload(self.active_browser());
                     }
                 }
                 Shortcut::ToggleBookmark => self.toggle_bookmark_current(),
                 Shortcut::SleepInactive => self.sleep_inactive_now(),
+                Shortcut::Find => {
+                    if !self.tabs.active().is_internal_page() {
+                        self.find_bar.open();
+                        self.page_focused = false;
+                    }
+                }
+                Shortcut::OpenInternal(page) => self.navigate_active(ctx, page.url()),
             }
         }
     }
 
     fn forward_input(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        // Menus, the suggestions dropdown, the find bar and the
+        // permission prompt float over the page: their clicks
+        // and keys are theirs, never the page's.
+        let overlay =
+            self.chrome.overlay_open() || self.find_bar.open || self.active_prompt().is_some();
         let active = self.active_browser();
         let ppp = ui.ctx().pixels_per_point();
         let modifiers = modifiers_of(ui);
@@ -958,14 +1418,14 @@ impl Shell {
 
         // Clicking the page focuses it; clicking the chrome (or
         // focusing the address bar) takes keyboard focus away.
-        if ui.input(|i| i.pointer.primary_pressed()) {
+        if ui.input(|i| i.pointer.primary_pressed()) && !overlay {
             let on_page = ui
                 .input(|i| i.pointer.interact_pos())
                 .is_some_and(|pos| rect.contains(pos));
             self.page_focused = on_page;
             self.engine.set_focus(active, on_page);
         }
-        if self.chrome.address_focused() {
+        if self.chrome.address_focused() || overlay {
             self.page_focused = false;
         }
 
@@ -985,7 +1445,7 @@ impl Shell {
             // can press and release inside one frame batch, by
             // which time the button is no longer "down on" the
             // widget and the press would be dropped.
-            if ui.input(|i| i.pointer.button_pressed(button)) {
+            if ui.input(|i| i.pointer.button_pressed(button)) && !overlay {
                 if let Some(pos) = ui
                     .input(|i| i.pointer.interact_pos())
                     .filter(|pos| rect.contains(*pos))
@@ -1018,7 +1478,7 @@ impl Shell {
                     .mouse_click(active, x, y, engine_button, true, 1, modifiers);
             }
         }
-        if response.hovered() {
+        if response.hovered() && !overlay {
             let scroll = ui.input(|i| i.smooth_scroll_delta);
             if scroll != egui::Vec2::ZERO {
                 if let Some(pos) = response.hover_pos() {
@@ -1061,13 +1521,19 @@ impl Shell {
                     ..
                 } => {
                     // Shell shortcuts are not page input.
-                    if key_modifiers.ctrl && key_modifiers.shift && key == egui::Key::S {
+                    if key_modifiers.ctrl
+                        && key_modifiers.shift
+                        && matches!(key, egui::Key::S | egui::Key::O)
+                    {
                         continue;
                     }
                     if key_modifiers.ctrl
                         && matches!(
                             key,
                             egui::Key::D
+                                | egui::Key::F
+                                | egui::Key::H
+                                | egui::Key::Comma
                                 | egui::Key::L
                                 | egui::Key::R
                                 | egui::Key::T
@@ -1118,6 +1584,13 @@ impl eframe::App for Shell {
             self.sync_window_title(&ctx);
         }
         let suggestions = self.current_suggestions();
+        let policy = self.sleep_policy();
+        let sleepable: Vec<TabId> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|id| self.tabs.can_sleep_manually(*id, policy))
+            .collect();
         let data = ChromeData {
             palette: self.palette,
             search_engine: self.search_engine,
@@ -1127,12 +1600,16 @@ impl eframe::App for Shell {
             ram_bytes: self.ram_bytes,
             asleep_count: self.tabs.asleep_count(),
             can_go_back: self.tabs.active().can_go_back
-                || self.back_to_new_tab.contains(&self.tabs.active().id),
+                || self.back_to_internal.contains_key(&self.tabs.active().id),
             can_go_forward: self.tabs.active().can_go_forward
-                || (self.tabs.active().is_new_tab()
+                || (self.tabs.active().is_internal_page()
                     && self
-                        .forward_from_new_tab
+                        .forward_from_internal
                         .contains_key(&self.tabs.active().id)),
+            show_ram_pill: self.settings.show_ram_pill,
+            can_sleep_inactive: self.can_sleep_inactive(),
+            sleepable: &sleepable,
+            version: VERSION,
         };
         let actions = self.chrome.show(ui, &self.tabs, &data);
         self.run_chrome_actions(&ctx, actions);
@@ -1152,35 +1629,67 @@ impl eframe::App for Shell {
             }
             self.last_size = Some(size);
         }
-        if !self.tabs.active().is_new_tab() {
+        if !self.tabs.active().is_internal_page() {
             self.upload_frame(&ctx);
         }
         self.write_marker();
 
-        if self.tabs.active().is_new_tab() {
-            // Native page: no CEF texture, no input forwarding;
-            // the search box owns the keyboard.
-            let greeting = local_greeting_line();
-            let active_id = self.tabs.active().id;
-            let can_sleep_inactive = self.tabs.iter().any(|tab| {
-                tab.id != active_id && !tab.asleep && !tab.pinned && !tab.audible && !tab.loading
-            });
-            let data = NewTabData {
-                palette: self.palette,
-                search_engine: self.search_engine,
-                greeting_line: &greeting,
-                shortcuts: &self.shortcuts,
-                recent: &self.recent,
-                now_unix: unix_now(),
-                asleep_count: self.tabs.asleep_count(),
-                tab_count: self.tabs.len(),
-                ram_bytes: self.ram_bytes,
-                sleep_auto: self.sleep_after_secs > 0,
-                can_sleep_inactive,
-            };
-            let actions = self.new_tab.show(ui, rect, active_id, &data);
-            self.run_new_tab_actions(&ctx, actions);
-            return;
+        // Native pages: no CEF texture, no input forwarding.
+        match self.tabs.active().internal_page() {
+            Some(InternalPage::NewTab) => {
+                let greeting = local_greeting_line();
+                let active_id = self.tabs.active().id;
+                let data = NewTabData {
+                    palette: self.palette,
+                    search_engine: self.search_engine,
+                    greeting_line: &greeting,
+                    shortcuts: &self.shortcuts,
+                    recent: &self.recent,
+                    now_unix: unix_now(),
+                    asleep_count: self.tabs.asleep_count(),
+                    tab_count: self.tabs.len(),
+                    ram_bytes: self.ram_bytes,
+                    sleep_auto: self.settings.sleep_enabled && self.sleep_policy().timeout_secs > 0,
+                    can_sleep_inactive: self.can_sleep_inactive(),
+                };
+                let actions = self.new_tab.show(ui, rect, active_id, &data);
+                self.run_new_tab_actions(&ctx, actions);
+                return;
+            }
+            Some(InternalPage::Settings) => {
+                let data = SettingsData {
+                    palette: self.palette,
+                    settings: &self.settings,
+                    asleep_count: self.tabs.asleep_count(),
+                    ram_bytes: self.ram_bytes,
+                    history_count: self.history_count(),
+                    version: VERSION,
+                };
+                let actions = self.settings_page.show(ui, rect, &data);
+                self.run_settings_actions(&ctx, actions);
+                return;
+            }
+            Some(InternalPage::History) => {
+                let data = HistoryData {
+                    palette: self.palette,
+                    entries: &self.history_entries,
+                    now_unix: unix_now(),
+                    utc_offset_secs: local_utc_offset_secs(),
+                };
+                let actions = self.history_page.show(ui, rect, &data);
+                self.run_history_actions(&ctx, actions);
+                return;
+            }
+            Some(InternalPage::Bookmarks) => {
+                let data = BookmarksData {
+                    palette: self.palette,
+                    bookmarks: &self.bookmarks,
+                };
+                let actions = self.bookmarks_page.show(ui, rect, &data);
+                self.run_bookmarks_actions(&ctx, actions);
+                return;
+            }
+            None => {}
         }
 
         let painter = ui.painter_at(rect);
@@ -1202,6 +1711,21 @@ impl eframe::App for Shell {
             );
         }
         self.forward_input(ui, rect);
+
+        // Floating over the page (design 09): the permission
+        // prompt first — while it is up, the find bar waits, so
+        // Esc answers the prompt and nothing else.
+        let prompt = self
+            .active_prompt()
+            .map(|prompt| (prompt.heading.clone(), prompt.body.clone()));
+        if let Some((heading, body)) = prompt {
+            if let Some(action) = show_permission_prompt(ui, rect, self.palette, &heading, &body) {
+                self.answer_prompt(action);
+            }
+        } else if self.find_bar.open {
+            let actions = self.find_bar.show(ui, rect, self.palette);
+            self.run_find_actions(actions);
+        }
     }
 }
 
@@ -1252,6 +1776,20 @@ fn local_greeting_line() -> String {
         month,
         day,
     )
+}
+
+/// Local offset from UTC in seconds (Dhaka: 21600), for
+/// History day grouping. Falls back to UTC.
+fn local_utc_offset_secs() -> i64 {
+    let secs = unix_now();
+    // SAFETY: same localtime_r use as `local_greeting_line`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if result.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff as i64
+    }
 }
 
 fn modifiers_of(ui: &egui::Ui) -> Modifiers {
@@ -1379,15 +1917,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::initialize(&engine_config())?;
     eprintln!("[feathertab] CEF initialized (windowless)");
 
-    let start_url =
-        std::env::var("FEATHERTAB_START_URL").unwrap_or_else(|_| NEW_TAB_URL.to_owned());
+    let normalize = |url: &str| {
+        InternalPage::from_url(url).map_or_else(|| url.to_owned(), |page| page.url().to_owned())
+    };
+    let start_url = normalize(
+        &std::env::var("FEATHERTAB_START_URL").unwrap_or_else(|_| NEW_TAB_URL.to_owned()),
+    );
     let start_urls: Vec<String> = std::env::var("FEATHERTAB_START_URLS")
         .map(|value| {
             value
                 .split(',')
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
-                .map(str::to_owned)
+                .map(normalize)
                 .collect()
         })
         .unwrap_or_default();
