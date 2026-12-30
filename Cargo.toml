@@ -1,7 +1,24 @@
 [workspace]
 resolver = "2"
-members = ["crates/feathertab-spike"]
+members = [
+    "crates/feathertab",
+    "crates/ft-core",
+    "crates/ft-engine",
+    "crates/ft-ui",
+]
 
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
+version = "0.1.0"
+
+[workspace.dependencies]
+cef = "=158.1.1"
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "x11",
+    "default_fonts",
+] }
+raw-window-handle = "0.6"
+winit = { version = "0.30", default-features = false, features = ["x11"] }

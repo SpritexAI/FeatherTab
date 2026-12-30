@@ -109,3 +109,9 @@ Single spike crate at `crates/feathertab-spike`. It is not the
 `ft-core` / `ft-engine` / `ft-ui` structure from the requirement;
 that split starts now that the embedding question is settled:
 off-screen rendering into an egui texture is the path.
+
+> Update (core shell step): the spike crate has been removed and
+> its mechanism now lives in `crates/ft-engine`, behind the
+> `ft-core` / `ft-ui` / `feathertab` split. This file stays as
+> the record of how the embedding question was settled. The
+> `SPIKE_*` environment variables above became `FEATHERTAB_*`.

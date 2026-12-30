@@ -885,12 +885,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "feathertab-spike"
+name = "feathertab"
 version = "0.1.0"
 dependencies = [
- "cef",
  "eframe",
  "egui",
+ "ft-core",
+ "ft-engine",
+ "ft-ui",
  "raw-window-handle",
  "winit",
 ]
@@ -981,6 +983,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8facec013726209d526295c247544b8a279dc184aaa6e483c7d3903c20ee1f0f"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "ft-core"
+version = "0.1.0"
+
+[[package]]
+name = "ft-engine"
+version = "0.1.0"
+dependencies = [
+ "cef",
+]
+
+[[package]]
+name = "ft-ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "ft-core",
 ]
 
 [[package]]
