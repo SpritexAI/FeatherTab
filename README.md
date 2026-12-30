@@ -2,7 +2,10 @@
 
 <img src="assets/logo.png" width="128" alt="FeatherTab logo" />
 
-# FeatherTab
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.png" />
+  <img src="assets/wordmark-light.png" width="320" alt="FeatherTab" />
+</picture>
 
 <img src="https://readme-typing-svg.demolab.com?font=Inter&weight=600&size=22&duration=2600&pause=900&color=08B8A8&center=true&vCenter=true&width=560&lines=Tabs+as+light+as+feathers.;Many+tabs.+Low+RAM.;A+lightweight+Rust+browser." alt="Tabs as light as feathers" />
 
@@ -81,7 +84,14 @@ set in Inter.
       (`about:history`), Bookmarks (`about:bookmarks`), main and
       tab context menus, find bar (Ctrl+F), permission prompts
       (camera/mic/location/notifications, Block by default)
-- [ ] Packaging — .deb, AppImage, CI releases
+- [x] Downloads — CEF download handler saving to the XDG
+      download directory with sanitized, collision-free names,
+      toolbar popover with progress and cancel, Downloads page
+      (`about:downloads`, Ctrl+J), open / show-in-folder, and
+      download history in the SQLite profile
+- [x] Packaging — .deb and AppImage build scripts with the CEF
+      runtime bundled, desktop entry and icon, and a CI packaging
+      workflow (manual/tag) uploading both as artifacts
 
 The full plan, scope and reasoning are in
 [REQUIREMENT.md](REQUIREMENT.md).
@@ -108,21 +118,37 @@ on that sit the core shell, multi-tab (one CEF browser per tab),
 SQLite history/bookmarks/settings, tab sleep with a live RAM
 pill, the native New Tab page, and the Settings, History and
 Bookmarks screens with menus, find-in-page and permission
-prompts. Packaging is next. Star the repo to follow
+prompts, downloads with a toolbar popover and history
+page, and .deb/AppImage packaging. Star the repo to follow
 along; issues and discussion are welcome, especially from people who
 also keep too many tabs open.
+
+## Install (Linux)
+
+Packages are built by the `Packaging` CI workflow (manual runs
+and version tags) and by the scripts in
+[`packaging/`](packaging/README.md):
+
+```sh
+sudo apt install ./feathertab_0.1.0_amd64.deb   # Debian/Ubuntu/Mint
+chmod +x FeatherTab-0.1.0-x86_64.AppImage       # or the AppImage
+./FeatherTab-0.1.0-x86_64.AppImage
+```
+
+See [`packaging/README.md`](packaging/README.md) for details,
+including building the packages yourself.
 
 ## Build and run (development)
 
 ```sh
 cargo build
-LD_LIBRARY_PATH="$PWD/target/debug:$LD_LIBRARY_PATH" \
-  ./target/debug/feathertab
+./target/debug/feathertab
 ```
 
-The CEF runtime files are copied next to the binary by the build;
-`LD_LIBRARY_PATH` makes the loader find `libcef.so`. On
-Debian/Ubuntu/Mint you may need `libxkbcommon-x11-0` and
+The CEF runtime files are copied next to the binary by the build,
+and an `$ORIGIN` runpath (`.cargo/config.toml`) makes the loader
+find `libcef.so` there — the same layout the .deb and AppImage
+use. On Debian/Ubuntu/Mint you may need `libxkbcommon-x11-0` and
 `libxcb-xkb1` plus the usual Chromium runtime libraries.
 
 ## License
