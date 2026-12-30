@@ -1,20 +1,148 @@
 //! Address-bar input resolution.
 //!
-//! Turns what the user typed into either a URL to navigate to, or
-//! `NotUrl`. There is deliberately no search fallback yet: the
-//! default search engine is still undecided (see REQUIREMENT.md),
-//! so non-URL text does nothing and the chrome shows a hint instead
-//! of silently sending the text to some hardcoded engine.
+//! Turns what the user typed into either a URL to navigate to, a
+//! search on the configured engine, or `NotUrl` for input that is
+//! neither (a refused scheme like `javascript:`).
+//!
+//! The default search engine is still an open decision in
+//! REQUIREMENT.md. The design screens show Google, so Google is
+//! the stored default, and the engine is a setting
+//! (`search_engine`: `google`, `duckduckgo` or `bing`) rather
+//! than a hardcoded choice — changing the default later is a
+//! one-line change, and the user can already switch it in the
+//! profile.
 
 /// What the shell should do with address-bar input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressAction {
     /// Navigate to this absolute URL.
     Navigate(String),
-    /// Not a URL. The chrome shows a hint; nothing is sent anywhere.
+    /// Not a URL and not searchable (a refused scheme). The
+    /// chrome shows a hint; nothing is sent anywhere.
     NotUrl,
     /// Empty input; do nothing at all.
     Empty,
+}
+
+/// A search engine the address bar and New Tab search box can
+/// send queries to. Stored in the profile by [`Self::setting_name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchEngine {
+    /// The design screens show Google; it is the default until
+    /// the open decision in REQUIREMENT.md is made.
+    #[default]
+    Google,
+    DuckDuckGo,
+    Bing,
+}
+
+impl SearchEngine {
+    /// Parse a stored setting value. Unknown or empty values
+    /// fall back to the default rather than breaking search.
+    pub fn from_setting_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "duckduckgo" | "duck-duck-go" | "ddg" => Self::DuckDuckGo,
+            "bing" => Self::Bing,
+            _ => Self::Google,
+        }
+    }
+
+    /// The value stored in the profile's `search_engine` setting.
+    pub fn setting_name(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Bing => "bing",
+        }
+    }
+
+    /// Human-readable name for the search box and settings.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Bing => "Bing",
+        }
+    }
+
+    /// The letter shown on the search box's engine tile.
+    pub fn tile_letter(self) -> char {
+        match self {
+            Self::Google => 'G',
+            Self::DuckDuckGo => 'D',
+            Self::Bing => 'B',
+        }
+    }
+
+    /// The results URL for `query`, percent-encoded.
+    pub fn search_url(self, query: &str) -> String {
+        let base = match self {
+            Self::Google => "https://www.google.com/search?q=",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+        };
+        format!("{base}{}", percent_encode_query(query.trim()))
+    }
+}
+
+/// Percent-encode a search query for a URL query component:
+/// unreserved characters pass through, spaces become `+`, and
+/// everything else (including `&`, `+`, `%` and non-ASCII) is
+/// `%XX` over its UTF-8 bytes, so a query can never break out
+/// of the `q=` parameter or smuggle extra parameters in.
+fn percent_encode_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for byte in query.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Resolve typed text the way the address bar and the New Tab
+/// search box do: a URL navigates, anything else searches on
+/// `engine` — except a refused explicit scheme (`javascript:`,
+/// `data:`, …), which stays `NotUrl` and is sent nowhere.
+pub fn resolve_input(input: &str, engine: SearchEngine) -> AddressAction {
+    match resolve_address_input(input) {
+        AddressAction::NotUrl if is_refused_scheme(input.trim()) => AddressAction::NotUrl,
+        AddressAction::NotUrl => AddressAction::Navigate(engine.search_url(input)),
+        other => other,
+    }
+}
+
+/// An explicit scheme FeatherTab refuses to navigate to *or*
+/// search for: script/data schemes and other browsers' internal
+/// schemes, typed with no spaces. Anything else with a colon —
+/// `site:example.com rust`, `what is 3:30`, an unknown scheme —
+/// is an ordinary search, the way other browsers treat it.
+fn is_refused_scheme(text: &str) -> bool {
+    if text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, _rest)) = text.split_once(':') else {
+        return false;
+    };
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "javascript"
+            | "data"
+            | "vbscript"
+            | "blob"
+            | "filesystem"
+            | "view-source"
+            | "chrome"
+            | "chrome-extension"
+            | "moz-extension"
+            | "ftp"
+            | "ws"
+            | "wss"
+    )
 }
 
 /// Resolve raw address-bar text.
@@ -28,7 +156,8 @@ pub enum AddressAction {
 ///   `example.com:8080`) gets `https://`
 /// - an IPv4 address gets `http://` (bare IPs rarely have TLS)
 /// - anything else — spaces, a single word, other schemes — is
-///   `NotUrl`
+///   `NotUrl` here; [`resolve_input`] turns the searchable
+///   part of that into a search
 pub fn resolve_address_input(input: &str) -> AddressAction {
     let text = input.trim();
     if text.is_empty() {
@@ -232,6 +361,93 @@ mod tests {
             "user@example.com",       // userinfo in bare input
         ] {
             assert_eq!(nav(input), AddressAction::NotUrl, "input: {input}");
+        }
+    }
+    #[test]
+    fn search_engines_build_encoded_urls() {
+        assert_eq!(
+            SearchEngine::Google.search_url("rust async"),
+            "https://www.google.com/search?q=rust+async"
+        );
+        assert_eq!(
+            SearchEngine::DuckDuckGo.search_url("rust async"),
+            "https://duckduckgo.com/?q=rust+async"
+        );
+        assert_eq!(
+            SearchEngine::Bing.search_url("rust async"),
+            "https://www.bing.com/search?q=rust+async"
+        );
+        // A query cannot break out of q= or add parameters.
+        assert_eq!(
+            SearchEngine::Google.search_url("a&b=c+d%e"),
+            "https://www.google.com/search?q=a%26b%3Dc%2Bd%25e"
+        );
+        // Non-ASCII is UTF-8 percent-encoded.
+        assert_eq!(
+            SearchEngine::Google.search_url("ঢাকা"),
+            "https://www.google.com/search?q=%E0%A6%A2%E0%A6%BE%E0%A6%95%E0%A6%BE"
+        );
+        assert_eq!(
+            SearchEngine::Google.search_url("  trimmed  "),
+            "https://www.google.com/search?q=trimmed"
+        );
+    }
+
+    #[test]
+    fn search_engine_setting_names_round_trip_with_fallback() {
+        for engine in [
+            SearchEngine::Google,
+            SearchEngine::DuckDuckGo,
+            SearchEngine::Bing,
+        ] {
+            assert_eq!(
+                SearchEngine::from_setting_name(engine.setting_name()),
+                engine
+            );
+        }
+        assert_eq!(SearchEngine::default(), SearchEngine::Google);
+        assert_eq!(
+            SearchEngine::from_setting_name(" DuckDuckGo "),
+            SearchEngine::DuckDuckGo
+        );
+        assert_eq!(SearchEngine::from_setting_name(""), SearchEngine::Google);
+        assert_eq!(
+            SearchEngine::from_setting_name("altavista"),
+            SearchEngine::Google
+        );
+    }
+
+    #[test]
+    fn resolve_input_searches_non_urls_but_refuses_schemes() {
+        let google = SearchEngine::Google;
+        assert_eq!(
+            resolve_input("hello world", google),
+            AddressAction::Navigate("https://www.google.com/search?q=hello+world".to_owned())
+        );
+        assert_eq!(
+            resolve_input("hello", SearchEngine::DuckDuckGo),
+            AddressAction::Navigate("https://duckduckgo.com/?q=hello".to_owned())
+        );
+        // URLs still navigate, on any engine.
+        assert_eq!(
+            resolve_input("example.com", google),
+            AddressAction::Navigate("https://example.com".to_owned())
+        );
+        assert_eq!(resolve_input("  ", google), AddressAction::Empty);
+        // Colons inside an ordinary query still search.
+        assert_eq!(
+            resolve_input("site:example.com rust", google),
+            AddressAction::Navigate(
+                "https://www.google.com/search?q=site%3Aexample.com+rust".to_owned()
+            )
+        );
+        // Refused schemes are sent nowhere, not even to search.
+        for input in ["javascript:alert(1)", "data:text/html,hi", "ftp://x/y"] {
+            assert_eq!(
+                resolve_input(input, google),
+                AddressAction::NotUrl,
+                "input: {input}"
+            );
         }
     }
 }
