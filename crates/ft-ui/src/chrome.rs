@@ -9,7 +9,9 @@
 //! click closes too, and the `+` button opens a new tab.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
-use ft_core::{resolve_address_input, AddressAction, Tab, TabId, Tabs};
+use ft_core::{
+    resolve_address_input, AddressAction, Bookmark, Suggestion, SuggestionSource, Tab, TabId, Tabs,
+};
 
 use crate::theme;
 
@@ -25,6 +27,18 @@ pub enum ChromeAction {
     NewTab,
     ActivateTab(TabId),
     CloseTab(TabId),
+    /// Star button: bookmark / unbookmark the current page.
+    ToggleBookmark,
+}
+
+/// Profile data the chrome draws but does not own: the shell
+/// loads bookmarks from the store and computes suggestions for
+/// the text typed so far.
+pub struct ChromeData<'a> {
+    pub bookmarks: &'a [Bookmark],
+    pub suggestions: &'a [Suggestion],
+    /// Whether the active tab's page is bookmarked (star state).
+    pub current_bookmarked: bool,
 }
 
 /// Chrome-local state: what is being typed, and the hint shown
@@ -37,6 +51,14 @@ pub struct Chrome {
     address_focused: bool,
     focus_address_requested: bool,
     hint: Option<String>,
+    /// Highlighted suggestion row, if the user arrowed to one.
+    suggestion_selected: Option<usize>,
+    /// Query the selection belongs to; typing resets it.
+    suggestion_query: String,
+    /// Esc dismissed the dropdown for the current query.
+    suggestions_dismissed: bool,
+    /// Last drawn address-bar rect, for dropdown placement.
+    address_rect: Option<Rect>,
 }
 
 /// What the address bar shows for a tab URL. A fresh tab is
@@ -58,6 +80,10 @@ impl Chrome {
             address_focused: false,
             focus_address_requested: false,
             hint: None,
+            suggestion_selected: None,
+            suggestion_query: String::new(),
+            suggestions_dismissed: false,
+            address_rect: None,
         }
     }
 
@@ -74,6 +100,13 @@ impl Chrome {
     pub fn force_sync_address(&mut self, url: &str) {
         self.address_text = address_display(url).to_owned();
         self.hint = None;
+        self.suggestion_selected = None;
+        self.suggestions_dismissed = false;
+    }
+
+    /// Text typed so far, so the shell can query suggestions.
+    pub fn address_text(&self) -> &str {
+        &self.address_text
     }
 
     /// Drop address-bar focus (the active tab changed and the
@@ -95,11 +128,110 @@ impl Chrome {
 
     /// Draw the tab strip and toolbar. Returns the actions the
     /// user triggered this frame.
-    pub fn show(&mut self, ui: &mut egui::Ui, tabs: &Tabs) -> Vec<ChromeAction> {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        tabs: &Tabs,
+        data: &ChromeData<'_>,
+    ) -> Vec<ChromeAction> {
         let mut actions = Vec::new();
         self.show_tab_strip(ui, tabs, &mut actions);
-        self.show_toolbar(ui, tabs.active(), &mut actions);
+        self.show_toolbar(ui, tabs.active(), data, &mut actions);
+        if !data.bookmarks.is_empty() {
+            self.show_bookmarks_bar(ui, data.bookmarks, &mut actions);
+        }
+        self.show_suggestions(ui, data.suggestions, &mut actions);
         actions
+    }
+
+    fn show_bookmarks_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        bookmarks: &[Bookmark],
+        actions: &mut Vec<ChromeAction>,
+    ) {
+        let frame = egui::Frame::new()
+            .fill(theme::TOOLBAR_BG)
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 2,
+                bottom: 6,
+            });
+        egui::Panel::top("ft-bookmarks-bar")
+            .exact_size(theme::BOOKMARKS_BAR_HEIGHT)
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for bookmark in bookmarks {
+                        let label = if bookmark.title.trim().is_empty() {
+                            bookmark.url.as_str()
+                        } else {
+                            bookmark.title.trim()
+                        };
+                        let button = egui::Button::new(
+                            egui::RichText::new(truncate(label, 28))
+                                .font(theme::font_bookmark())
+                                .color(theme::TEXT),
+                        )
+                        .fill(theme::ADDRESS_BG)
+                        .corner_radius(CornerRadius::same(theme::RADIUS_BUTTON));
+                        if ui.add(button).on_hover_text(&bookmark.url).clicked() {
+                            actions.push(ChromeAction::Navigate(bookmark.url.clone()));
+                        }
+                    }
+                });
+            });
+    }
+
+    /// The suggestions dropdown, floating over the page under
+    /// the address bar. Keyboard selection lives in
+    /// `show_address_bar`; this draws rows and handles clicks.
+    fn show_suggestions(
+        &mut self,
+        ui: &mut egui::Ui,
+        suggestions: &[Suggestion],
+        actions: &mut Vec<ChromeAction>,
+    ) {
+        if !self.address_focused
+            || self.suggestions_dismissed
+            || self.address_text.trim().is_empty()
+            || suggestions.is_empty()
+        {
+            return;
+        }
+        let Some(address_rect) = self.address_rect else {
+            return;
+        };
+        let mut clicked: Option<String> = None;
+        egui::Area::new(egui::Id::unique("ft-suggestions"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(address_rect.min.x, address_rect.max.y + 6.0))
+            .show(ui.ctx(), |ui| {
+                let frame = egui::Frame::new()
+                    .fill(theme::TAB_ACTIVE_BG)
+                    .stroke(Stroke::new(1.0, theme::SEPARATOR))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_DROPDOWN))
+                    .inner_margin(egui::Margin::same(6));
+                frame.show(ui, |ui| {
+                    ui.set_width((address_rect.width() - 12.0).max(200.0));
+                    ui.vertical(|ui| {
+                        for (index, suggestion) in suggestions.iter().enumerate() {
+                            let selected = self.suggestion_selected == Some(index);
+                            if suggestion_row(ui, suggestion, selected) {
+                                clicked = Some(suggestion.url.clone());
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some(url) = clicked {
+            self.address_text = url.clone();
+            self.hint = None;
+            self.suggestion_selected = None;
+            self.suggestions_dismissed = true;
+            actions.push(ChromeAction::Navigate(url));
+        }
     }
 
     fn show_tab_strip(&mut self, ui: &mut egui::Ui, tabs: &Tabs, actions: &mut Vec<ChromeAction>) {
@@ -147,7 +279,13 @@ impl Chrome {
             });
     }
 
-    fn show_toolbar(&mut self, ui: &mut egui::Ui, tab: &Tab, actions: &mut Vec<ChromeAction>) {
+    fn show_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: &Tab,
+        data: &ChromeData<'_>,
+        actions: &mut Vec<ChromeAction>,
+    ) {
         let height = theme::TOOLBAR_HEIGHT + if self.hint.is_some() { 20.0 } else { 0.0 };
         let frame = egui::Frame::new()
             .fill(theme::TOOLBAR_BG)
@@ -175,7 +313,7 @@ impl Chrome {
                     } else if icon_button(ui, Icon::Reload, true, "Reload") {
                         actions.push(ChromeAction::Reload);
                     }
-                    self.show_address_bar(ui, tab, actions);
+                    self.show_address_bar(ui, tab, data, actions);
                 });
                 if let Some(hint) = &self.hint {
                     ui.label(
@@ -190,7 +328,20 @@ impl Chrome {
             });
     }
 
-    fn show_address_bar(&mut self, ui: &mut egui::Ui, tab: &Tab, actions: &mut Vec<ChromeAction>) {
+    fn show_address_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: &Tab,
+        data: &ChromeData<'_>,
+        actions: &mut Vec<ChromeAction>,
+    ) {
+        // Typing a new query resets keyboard selection and any
+        // Esc dismissal from the previous query.
+        if self.suggestion_query != self.address_text {
+            self.suggestion_query = self.address_text.clone();
+            self.suggestion_selected = None;
+            self.suggestions_dismissed = false;
+        }
         let bg = if self.address_focused {
             theme::ADDRESS_BG_FOCUSED
         } else {
@@ -201,7 +352,7 @@ impl Chrome {
             .fill(bg)
             .corner_radius(CornerRadius::same(theme::RADIUS_ADDRESS))
             .inner_margin(egui::Margin::symmetric(14, 7));
-        frame.show(ui, |ui| {
+        let frame_response = frame.show(ui, |ui| {
             ui.set_width((width - 28.0).max(80.0));
             ui.horizontal(|ui| {
                 // Secure indicator: teal dot for https, muted
@@ -218,6 +369,8 @@ impl Chrome {
                         theme::TEXT_DISABLED
                     },
                 );
+                // Reserve room for the star at the right edge.
+                let text_width = (ui.available_width() - 34.0).max(60.0);
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.address_text)
                         .id(self.address_id)
@@ -225,8 +378,11 @@ impl Chrome {
                         .font(theme::font_address())
                         .text_color(theme::TEXT)
                         .hint_text("Type a web address")
-                        .desired_width(ui.available_width()),
+                        .desired_width(text_width),
                 );
+                if star_button(ui, data.current_bookmarked) {
+                    actions.push(ChromeAction::ToggleBookmark);
+                }
                 if self.focus_address_requested {
                     response.request_focus();
                     // Select the whole address, like every browser:
@@ -246,35 +402,205 @@ impl Chrome {
                 }
                 self.address_focused = response.has_focus();
 
+                // Arrow keys walk the suggestions. The text field
+                // itself ignores Up/Down in single-line mode, so
+                // reading them here cannot fight the cursor.
+                if self.address_focused && !data.suggestions.is_empty() {
+                    let count = data.suggestions.len();
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        self.suggestions_dismissed = false;
+                        self.suggestion_selected = Some(match self.suggestion_selected {
+                            None => 0,
+                            Some(index) => (index + 1) % count,
+                        });
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        self.suggestions_dismissed = false;
+                        self.suggestion_selected = Some(match self.suggestion_selected {
+                            None | Some(0) => count - 1,
+                            Some(index) => index - 1,
+                        });
+                    }
+                }
+
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if response.lost_focus() && enter {
-                    match resolve_address_input(&self.address_text) {
-                        AddressAction::Navigate(url) => {
-                            self.hint = None;
-                            self.address_text = url.clone();
-                            actions.push(ChromeAction::Navigate(url));
+                    // A keyboard-selected suggestion wins over
+                    // resolving the typed text.
+                    let selected_url = self
+                        .suggestion_selected
+                        .and_then(|index| data.suggestions.get(index))
+                        .map(|suggestion| suggestion.url.clone());
+                    if let Some(url) = selected_url {
+                        self.hint = None;
+                        self.address_text = url.clone();
+                        self.suggestion_selected = None;
+                        actions.push(ChromeAction::Navigate(url));
+                    } else {
+                        match resolve_address_input(&self.address_text) {
+                            AddressAction::Navigate(url) => {
+                                self.hint = None;
+                                self.address_text = url.clone();
+                                actions.push(ChromeAction::Navigate(url));
+                            }
+                            AddressAction::NotUrl => {
+                                // No search engine is decided yet, so
+                                // say so instead of guessing one.
+                                self.hint = Some(
+                                    "Search isn't set up yet — type a web address, \
+                                     like example.com"
+                                        .to_owned(),
+                                );
+                            }
+                            AddressAction::Empty => {}
                         }
-                        AddressAction::NotUrl => {
-                            // No search engine is decided yet, so
-                            // say so instead of guessing one.
-                            self.hint = Some(
-                                "Search isn't set up yet — type a web address, \
-                                 like example.com"
-                                    .to_owned(),
-                            );
-                        }
-                        AddressAction::Empty => {}
                     }
                 }
                 if self.address_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.address_text = address_display(&tab.url).to_owned();
-                    self.hint = None;
-                    response.surrender_focus();
-                    self.address_focused = false;
+                    // The dropdown is open only while it is not
+                    // dismissed; suggestions stay non-empty after
+                    // dismissal, so keying off them alone would
+                    // trap every later Esc in the dismiss branch.
+                    let dropdown_open = !self.suggestions_dismissed
+                        && !self.address_text.trim().is_empty()
+                        && !data.suggestions.is_empty();
+                    if dropdown_open {
+                        // First Esc only closes the dropdown; the
+                        // next one exits address editing below.
+                        self.suggestion_selected = None;
+                        self.suggestions_dismissed = true;
+                    } else {
+                        self.address_text = address_display(&tab.url).to_owned();
+                        self.hint = None;
+                        response.surrender_focus();
+                        self.address_focused = false;
+                    }
                 }
             });
         });
+        self.address_rect = Some(frame_response.response.rect);
     }
+}
+
+/// Star toggle at the address bar's right edge: filled teal
+/// when the page is bookmarked, muted outline otherwise.
+/// Hand-drawn polygon, like the other chrome glyphs.
+fn star_button(ui: &mut egui::Ui, bookmarked: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    if response.hovered() {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_BUTTON),
+            theme::HOVER_BG,
+        );
+    }
+    let center = rect.center();
+    let mut points = Vec::with_capacity(10);
+    for i in 0..10 {
+        let radius = if i % 2 == 0 { 8.0 } else { 3.4 };
+        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        points.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
+    }
+    if bookmarked {
+        // A star is concave, so convex_polygon would fill the
+        // indentations; a filled path tessellates it correctly.
+        painter.add(egui::Shape::Path(egui::epaint::PathShape {
+            points,
+            closed: true,
+            fill: theme::TEAL,
+            stroke: egui::epaint::PathStroke::NONE,
+        }));
+    } else {
+        let color = if response.hovered() {
+            theme::TEXT
+        } else {
+            theme::TEXT_MUTED
+        };
+        points.push(points[0]);
+        painter.add(egui::Shape::line(points, Stroke::new(1.4, color)));
+    }
+    let clicked = response.clicked();
+    response.on_hover_text(if bookmarked {
+        "Remove bookmark (Ctrl+D)"
+    } else {
+        "Bookmark this page (Ctrl+D)"
+    });
+    clicked
+}
+
+/// One dropdown row: source label, title, URL. Returns true
+/// when clicked. Hovering does not steal keyboard selection;
+/// the highlight is keyboard state, the hover fill is pointer
+/// feedback, and either reads clearly on its own.
+fn suggestion_row(ui: &mut egui::Ui, suggestion: &Suggestion, selected: bool) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, theme::SUGGESTION_ROW_HEIGHT),
+        Sense::click(),
+    );
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_BUTTON),
+            theme::TEAL.gamma_multiply(0.28),
+        );
+    } else if response.hovered() {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_BUTTON),
+            theme::HOVER_BG,
+        );
+    }
+    let source = match suggestion.source {
+        SuggestionSource::Bookmark => "Bookmark",
+        SuggestionSource::History => "History",
+    };
+    painter.text(
+        Pos2::new(rect.min.x + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        source,
+        theme::font_hint(),
+        theme::TEAL,
+    );
+    let title = if suggestion.title.trim().is_empty() {
+        suggestion.url.as_str()
+    } else {
+        suggestion.title.trim()
+    };
+    let text_x = rect.min.x + 78.0;
+    let clip = Rect::from_min_max(
+        Pos2::new(text_x, rect.min.y),
+        Pos2::new(rect.max.x - 8.0, rect.max.y),
+    );
+    let painter = painter.with_clip_rect(clip);
+    painter.text(
+        Pos2::new(text_x, rect.min.y + 12.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::font_suggestion(),
+        theme::TEXT,
+    );
+    painter.text(
+        Pos2::new(text_x, rect.min.y + 28.0),
+        Align2::LEFT_CENTER,
+        &suggestion.url,
+        theme::font_hint(),
+        theme::TEXT_MUTED,
+    );
+    response.clicked()
+}
+
+/// Truncate to `max_chars` characters with an ellipsis, on a
+/// char boundary (titles are not ASCII-only).
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// One tab: favicon placeholder (or spinner while loading),

@@ -4,19 +4,22 @@
 //! pages rendered off-screen into a texture (`ft-engine`, one
 //! browser per tab), with tab state in `ft-core`. Inactive tabs
 //! keep their page and history and are hidden from CEF so they
-//! stop painting; tab sleep, history and the New Tab page are
-//! later steps in REQUIREMENT.md. Until the New Tab page lands, a
+//! stop painting. History, bookmarks and settings persist in a
+//! local SQLite profile (`ft-core` store); tab sleep and the
+//! New Tab page are later steps in REQUIREMENT.md. Until the New Tab page lands, a
 //! new tab is `about:blank` with an empty, focused address bar.
 //! Closing the last tab opens a fresh one; the window stays open.
 //!
 //! Shortcuts: Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab /
 //! Ctrl+Shift+Tab cycle, Ctrl+1…8 jump, Ctrl+9 last tab,
-//! Ctrl+L address bar, Ctrl+R / F5 reload.
+//! Ctrl+L address bar, Ctrl+R / F5 reload, Ctrl+D bookmark.
 //!
 //! Environment variables (testing and packaging hooks, not user
 //! settings):
 //! - `FEATHERTAB_START_URL` — first page (default example.com)
 //! - `FEATHERTAB_CACHE` — CEF cache directory
+//! - `FEATHERTAB_DB` — profile database path (default:
+//!   `$XDG_DATA_HOME/feathertab/feathertab.db`)
 //! - `CEF_PATH` — CEF resources directory override
 //! - `FEATHERTAB_IGNORE_CERT_ERRORS=1` — test proxies only; never
 //!   a default, never for real browsing
@@ -27,9 +30,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ft_core::{TabId, Tabs};
+use ft_core::{default_db_path, Bookmark, Settings, Store, Suggestion, TabId, Tabs};
 use ft_engine::{BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton};
-use ft_ui::{theme, Chrome, ChromeAction};
+use ft_ui::{theme, Chrome, ChromeAction, ChromeData};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const START_URL: &str = "https://example.com/";
@@ -38,6 +41,26 @@ const NEW_TAB_URL: &str = "about:blank";
 
 struct Shell {
     engine: Engine,
+    /// Local profile (history/bookmarks/settings). `None` when
+    /// the database could not be opened: browsing continues
+    /// without persistence rather than not at all.
+    store: Option<Store>,
+    /// Cached bookmarks for the bar, refreshed on toggle.
+    bookmarks: Vec<Bookmark>,
+    /// Loaded once at startup; the settings UI is a later step.
+    /// `sleep_timeout_minutes` is consumed by tab sleep (next
+    /// step); `search_engine` is stored but unused until the
+    /// engine choice is decided.
+    settings: Settings,
+    /// Last URL recorded to history per tab, so repeated
+    /// address-change callbacks for one navigation count once.
+    last_recorded: HashMap<TabId, String>,
+    /// Whether the tab's current load already produced a
+    /// history record. Reset when a load starts, so a reload
+    /// or same-URL navigation — where the address never
+    /// changes and no address callback fires — still counts
+    /// once, at load end.
+    recorded_this_load: HashMap<TabId, bool>,
     tabs: Tabs,
     chrome: Chrome,
     parent_xid: Option<u64>,
@@ -72,8 +95,38 @@ impl Shell {
                 _ => None,
             }
         });
+        let db_path = std::env::var_os("FEATHERTAB_DB")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_db_path);
+        let (store, bookmarks, settings) = match Store::open(&db_path) {
+            Ok(store) => {
+                let bookmarks = store.bookmarks().unwrap_or_default();
+                let settings = store.settings().unwrap_or_default();
+                eprintln!(
+                    "[feathertab] profile {} ({} bookmarks, sleep {} min, search {}, theme {})",
+                    db_path.display(),
+                    bookmarks.len(),
+                    settings.sleep_timeout_minutes,
+                    settings.search_engine,
+                    settings.theme,
+                );
+                (Some(store), bookmarks, settings)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[feathertab] profile {} unavailable ({error}); continuing without persistence",
+                    db_path.display()
+                );
+                (None, Vec::new(), Settings::default())
+            }
+        };
         Self {
             engine,
+            store,
+            bookmarks,
+            settings,
+            last_recorded: HashMap::new(),
+            recorded_this_load: HashMap::new(),
             tabs: Tabs::new(start_url.clone()),
             chrome: Chrome::new(&start_url),
             parent_xid,
@@ -147,6 +200,8 @@ impl Shell {
         };
         self.engine.close_browser(BrowserId(outcome.closed_id.0));
         self.browser_retry_at.remove(&outcome.closed_id);
+        self.last_recorded.remove(&outcome.closed_id);
+        self.recorded_this_load.remove(&outcome.closed_id);
         eprintln!(
             "[feathertab] closed tab {}{}",
             outcome.closed_id.0,
@@ -179,13 +234,41 @@ impl Shell {
                     eprintln!("[feathertab] browser closed for tab {}", id.0);
                 }
                 EngineEventKind::TitleChanged(title) => {
+                    // Titles often arrive after the address
+                    // commits; fill the history row in.
+                    if let (Some(store), Some(tab)) = (&self.store, self.tabs.get(id)) {
+                        let _ = store.update_history_title(&tab.url.clone(), &title);
+                    }
                     self.tabs.on_title_changed(id, title);
                     if is_active {
                         self.sync_window_title(ctx);
                     }
                 }
                 EngineEventKind::AddressChanged(url) => {
-                    self.tabs.on_address_changed(id, url);
+                    // The engine only forwards main-frame address
+                    // changes, so this is a navigation commit,
+                    // never a subframe. The store itself drops
+                    // non-http(s) URLs (about:blank, file://).
+                    let title = self
+                        .tabs
+                        .get(id)
+                        .map(|tab| tab.title.clone())
+                        .unwrap_or_default();
+                    self.tabs.on_address_changed(id, url.clone());
+                    if self.last_recorded.get(&id) != Some(&url) {
+                        if let Some(store) = &self.store {
+                            match store.record_visit(&url, &title, unix_now()) {
+                                Ok(true) => {
+                                    self.last_recorded.insert(id, url);
+                                    self.recorded_this_load.insert(id, true);
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    eprintln!("[feathertab] history write failed: {error}");
+                                }
+                            }
+                        }
+                    }
                 }
                 EngineEventKind::FaviconUrlsChanged(urls) => {
                     self.tabs.on_favicon_urls_changed(id, urls);
@@ -195,11 +278,37 @@ impl Shell {
                     can_go_back,
                     can_go_forward,
                 } => {
+                    if loading {
+                        // A new navigation starts: it gets its
+                        // own history record even if it lands on
+                        // the same URL as the last one.
+                        self.recorded_this_load.insert(id, false);
+                    }
                     self.tabs
                         .on_loading_changed(id, loading, can_go_back, can_go_forward);
                 }
                 EngineEventKind::LoadEnded { http_status } => {
                     eprintln!("[feathertab] tab {} load ended, HTTP {http_status}", id.0);
+                    // Reload / same-URL navigation: the address
+                    // never changed, so no address callback
+                    // recorded this visit. Record it here, once
+                    // per load. HTTP 0 means no response (error
+                    // page), which is not a visit.
+                    if http_status > 0 && self.recorded_this_load.get(&id) == Some(&false) {
+                        if let (Some(store), Some(tab)) = (&self.store, self.tabs.get(id)) {
+                            let (url, title) = (tab.url.clone(), tab.title.clone());
+                            match store.record_visit(&url, &title, unix_now()) {
+                                Ok(true) => {
+                                    self.last_recorded.insert(id, url);
+                                    self.recorded_this_load.insert(id, true);
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    eprintln!("[feathertab] history write failed: {error}");
+                                }
+                            }
+                        }
+                    }
                 }
                 EngineEventKind::LoadError { code, url } => {
                     eprintln!("[feathertab] tab {} load error {code}: {url}", id.0);
@@ -240,8 +349,45 @@ impl Shell {
                 ChromeAction::NewTab => self.open_new_tab(ctx, NEW_TAB_URL, false),
                 ChromeAction::ActivateTab(id) => self.activate_tab(ctx, id),
                 ChromeAction::CloseTab(id) => self.close_tab(ctx, id),
+                ChromeAction::ToggleBookmark => self.toggle_bookmark_current(),
             }
         }
+    }
+
+    /// Ctrl+D / star: toggle a bookmark for the active page.
+    fn toggle_bookmark_current(&mut self) {
+        let tab = self.tabs.active();
+        let (url, title) = (tab.url.clone(), tab.display_title().to_owned());
+        let Some(store) = &self.store else {
+            eprintln!("[feathertab] bookmark ignored: no profile store");
+            return;
+        };
+        match store.toggle_bookmark(&url, &title, unix_now()) {
+            Ok(true) => eprintln!("[feathertab] bookmarked {url}"),
+            Ok(false) => eprintln!("[feathertab] bookmark removed {url}"),
+            Err(error) => eprintln!("[feathertab] bookmark failed: {error}"),
+        }
+        self.bookmarks = store.bookmarks().unwrap_or_default();
+    }
+
+    fn current_bookmarked(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| {
+            store
+                .is_bookmarked(&self.tabs.active().url)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Suggestions for the text typed so far; empty unless the
+    /// address bar is focused with something typed.
+    fn current_suggestions(&self) -> Vec<Suggestion> {
+        if !self.chrome.address_focused() || self.chrome.address_text().trim().is_empty() {
+            return Vec::new();
+        }
+        self.store
+            .as_ref()
+            .and_then(|store| store.suggestions(self.chrome.address_text(), 8).ok())
+            .unwrap_or_default()
     }
 
     /// Create browsers for tabs that do not have one yet (the
@@ -304,12 +450,22 @@ impl Shell {
             return;
         };
         let active = self.tabs.active();
+        let history = self
+            .store
+            .as_ref()
+            .and_then(|store| store.history_count().ok())
+            .unwrap_or(0);
         let key = format!(
-            "tabs={} active={} loading={} painted={} url={} title={}",
+            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} search={} theme={} url={} title={}",
             self.tabs.len(),
             self.tabs.active_index(),
             active.loading,
             self.texture.is_some() && self.last_paint.1 > 0,
+            self.bookmarks.len(),
+            history,
+            self.settings.sleep_timeout_minutes,
+            self.settings.search_engine,
+            self.settings.theme,
             active.url,
             active.display_title(),
         );
@@ -338,6 +494,7 @@ impl Shell {
             JumpLast,
             FocusAddress,
             Reload,
+            ToggleBookmark,
         }
         let shortcuts: Vec<Shortcut> = ctx.input(|i| {
             let mut found = Vec::new();
@@ -358,6 +515,7 @@ impl Shell {
                         egui::Key::Tab if modifiers.ctrl => Some(Shortcut::CycleNext),
                         egui::Key::L if modifiers.ctrl => Some(Shortcut::FocusAddress),
                         egui::Key::R if modifiers.ctrl => Some(Shortcut::Reload),
+                        egui::Key::D if modifiers.ctrl => Some(Shortcut::ToggleBookmark),
                         egui::Key::F5 => Some(Shortcut::Reload),
                         egui::Key::Num1 if modifiers.ctrl => Some(Shortcut::Jump(0)),
                         egui::Key::Num2 if modifiers.ctrl => Some(Shortcut::Jump(1)),
@@ -417,6 +575,7 @@ impl Shell {
                     self.page_focused = false;
                 }
                 Shortcut::Reload => self.engine.reload(self.active_browser()),
+                Shortcut::ToggleBookmark => self.toggle_bookmark_current(),
             }
         }
     }
@@ -545,7 +704,8 @@ impl Shell {
                     if key_modifiers.ctrl
                         && matches!(
                             key,
-                            egui::Key::L
+                            egui::Key::D
+                                | egui::Key::L
                                 | egui::Key::R
                                 | egui::Key::T
                                 | egui::Key::W
@@ -589,7 +749,13 @@ impl eframe::App for Shell {
         // CEF callbacks arrive on CEF threads; poll every frame.
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
-        let actions = self.chrome.show(ui, &self.tabs);
+        let suggestions = self.current_suggestions();
+        let data = ChromeData {
+            bookmarks: &self.bookmarks,
+            suggestions: &suggestions,
+            current_bookmarked: self.current_bookmarked(),
+        };
+        let actions = self.chrome.show(ui, &self.tabs, &data);
         self.run_chrome_actions(&ctx, actions);
 
         let rect = ui.available_rect_before_wrap();
@@ -630,6 +796,14 @@ impl eframe::App for Shell {
         }
         self.forward_input(ui, rect);
     }
+}
+
+/// Unix seconds for history/bookmark timestamps.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn modifiers_of(ui: &egui::Ui) -> Modifiers {
