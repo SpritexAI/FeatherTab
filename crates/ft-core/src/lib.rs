@@ -18,7 +18,7 @@ mod storage;
 mod tab;
 
 pub use address::{resolve_address_input, resolve_input, AddressAction, SearchEngine};
-pub use memory::{format_memory, process_tree_rss_bytes};
+pub use memory::{format_memory, process_tree_memory_bytes};
 pub use new_tab::{
     display_host, format_relative_time, greeting_line, select_recent, select_shortcuts, Shortcut,
 };

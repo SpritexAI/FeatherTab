@@ -40,7 +40,7 @@ pub struct NewTabData<'a> {
     pub now_unix: i64,
     pub asleep_count: usize,
     pub tab_count: usize,
-    /// Process-tree RSS for the Tab sleep card, when measurable.
+    /// Process-tree PSS for the Tab sleep card, when measurable.
     pub ram_bytes: Option<u64>,
     /// Automatic tab sleep is enabled (timeout > 0).
     pub sleep_auto: bool,
