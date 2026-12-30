@@ -1,0 +1,814 @@
+//! Local persistence: history, bookmarks and settings in SQLite.
+//!
+//! `rusqlite` with the `bundled` feature compiles SQLite from
+//! source, so the profile database needs no system SQLite library
+//! and behaves identically on every machine — the right trade for
+//! a local-only, single-user profile (REQUIREMENT.md: "History,
+//! bookmarks and settings in SQLite", "local only", no telemetry).
+//! An async pool (sqlx) would buy nothing here: one process, one
+//! connection, tiny queries on the UI thread.
+//!
+//! Schema versioning uses SQLite's `user_version` pragma.
+//! Migrations are idempotent: opening an up-to-date database is a
+//! no-op, and every `CREATE` is `IF NOT EXISTS`, so a crash
+//! mid-migration still reopens cleanly.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+/// Current schema version, stored in `PRAGMA user_version`.
+const SCHEMA_VERSION: i64 = 1;
+
+/// Setting keys. Values are stored as text; the typed accessors
+/// on [`Store`] parse them with defaults as fallback.
+pub mod keys {
+    /// Minutes of inactivity before a tab sleeps (Step 4 uses it).
+    pub const SLEEP_TIMEOUT_MINUTES: &str = "sleep_timeout_minutes";
+    /// Default search engine name. Stored now, used later: the
+    /// engine choice itself is still pending (see
+    /// [`super::Settings::default`]).
+    pub const SEARCH_ENGINE: &str = "search_engine";
+    /// UI theme name ("dark" until the light theme lands).
+    pub const THEME: &str = "theme";
+}
+
+/// One visited page. `visited_at` is Unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+    pub visited_at: i64,
+    pub visit_count: i64,
+}
+
+/// One bookmark. `folder` is "" for the bookmarks bar itself;
+/// named folders arrive with the bookmark manager. `created_at`
+/// is Unix seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bookmark {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub folder: String,
+    pub created_at: i64,
+}
+
+/// Where an address-bar suggestion came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestionSource {
+    Bookmark,
+    History,
+}
+
+/// One address-bar suggestion, from bookmarks or history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub url: String,
+    pub title: String,
+    pub source: SuggestionSource,
+    /// History visit count; 0 for bookmarks.
+    pub visit_count: i64,
+}
+
+/// Typed settings with defaults. The settings UI is a later step;
+/// this is the storage contract it will edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Minutes before an inactive tab sleeps. Default 30
+    /// (REQUIREMENT.md).
+    pub sleep_timeout_minutes: u32,
+    /// Search engine name. The design screens show Google, so
+    /// that is the stored default — but the choice is still
+    /// pending, so nothing searches with it yet: non-URL address
+    /// input keeps showing the "search isn't set up" hint until
+    /// the decision is made.
+    pub search_engine: String,
+    /// "dark" (the only theme so far).
+    pub theme: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sleep_timeout_minutes: 30,
+            search_engine: "google".to_owned(),
+            theme: "dark".to_owned(),
+        }
+    }
+}
+
+/// Storage failure. Wraps rusqlite so callers do not depend on it.
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Io(std::io::Error),
+    /// The database was written by a newer FeatherTab.
+    UnsupportedVersion(i64),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Sqlite(e) => write!(f, "sqlite error: {e}"),
+            StoreError::Io(e) => write!(f, "io error: {e}"),
+            StoreError::UnsupportedVersion(v) => {
+                write!(f, "database schema version {v} is newer than supported")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Sqlite(e)
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// The profile database path:
+/// `$XDG_DATA_HOME/feathertab/feathertab.db`, falling back to
+/// `~/.local/share/feathertab/feathertab.db`. A relative
+/// `XDG_DATA_HOME` is ignored, per the XDG spec.
+pub fn default_db_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let xdg = PathBuf::from(xdg);
+        if xdg.is_absolute() {
+            return xdg.join("feathertab").join("feathertab.db");
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    home.join(".local/share/feathertab/feathertab.db")
+}
+
+/// Only real web pages enter history/bookmarks. `about:blank`,
+/// `file://` test fixtures and other schemes are deliberately
+/// excluded — they are not places the user "visited" in the
+/// history sense, and suggesting them back would be noise.
+pub fn is_recordable_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") && url.len() > "http://".len())
+        || (lower.starts_with("https://") && url.len() > "https://".len())
+}
+
+/// The profile store: one SQLite connection, all profile data.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open (creating directories and the database if needed)
+    /// and migrate to the current schema.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn)
+    }
+
+    /// In-memory store, for tests.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self> {
+        let mut store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Bring the schema to [`SCHEMA_VERSION`]. Idempotent.
+    fn migrate(&mut self) -> Result<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedVersion(version));
+        }
+        if version < 1 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS history (
+                     url TEXT PRIMARY KEY,
+                     title TEXT NOT NULL DEFAULT '',
+                     visited_at INTEGER NOT NULL,
+                     visit_count INTEGER NOT NULL DEFAULT 1
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_history_visited_at
+                     ON history(visited_at DESC);
+                 CREATE TABLE IF NOT EXISTS bookmarks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     url TEXT NOT NULL,
+                     title TEXT NOT NULL DEFAULT '',
+                     folder TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(url, folder)
+                 );
+                 CREATE TABLE IF NOT EXISTS settings (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );",
+            )?;
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// The stored schema version (tests, diagnostics).
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    // -- History -------------------------------------------------
+
+    /// Record a main-frame visit. Returns false (and writes
+    /// nothing) for non-http(s) URLs. Re-visiting a URL bumps
+    /// its count and recency; a non-empty title replaces the old
+    /// one, an empty title never erases a known one (titles often
+    /// arrive after the address commits).
+    pub fn record_visit(&self, url: &str, title: &str, visited_at: i64) -> Result<bool> {
+        if !is_recordable_url(url) {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO history (url, title, visited_at, visit_count)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(url) DO UPDATE SET
+                 title = CASE WHEN excluded.title != ''
+                              THEN excluded.title ELSE history.title END,
+                 visited_at = excluded.visited_at,
+                 visit_count = history.visit_count + 1",
+            params![url, title.trim(), visited_at],
+        )?;
+        Ok(true)
+    }
+
+    /// Fill in a page title that arrived after its visit was
+    /// recorded. No-op for unknown URLs and empty titles.
+    pub fn update_history_title(&self, url: &str, title: &str) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() || !is_recordable_url(url) {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE history SET title = ?2 WHERE url = ?1",
+            params![url, title],
+        )?;
+        Ok(())
+    }
+
+    /// Most recent history first.
+    pub fn history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, visited_at, visit_count FROM history
+             ORDER BY visited_at DESC, visit_count DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(HistoryEntry {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                visited_at: row.get(2)?,
+                visit_count: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn history_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))?)
+    }
+
+    pub fn delete_history(&self, url: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM history WHERE url = ?1", params![url])?
+            > 0)
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+
+    // -- Bookmarks -----------------------------------------------
+
+    /// Add a bookmark (folder "" = bookmarks bar). Adding the
+    /// same URL to the same folder again updates its title and
+    /// returns the existing id — never a duplicate row.
+    pub fn add_bookmark(
+        &self,
+        url: &str,
+        title: &str,
+        folder: &str,
+        created_at: i64,
+    ) -> Result<Option<i64>> {
+        if !is_recordable_url(url) {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "INSERT INTO bookmarks (url, title, folder, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(url, folder) DO UPDATE SET
+                 title = CASE WHEN excluded.title != ''
+                              THEN excluded.title ELSE bookmarks.title END",
+            params![url, title.trim(), folder, created_at],
+        )?;
+        let id = self.conn.query_row(
+            "SELECT id FROM bookmarks WHERE url = ?1 AND folder = ?2",
+            params![url, folder],
+            |row| row.get(0),
+        )?;
+        Ok(Some(id))
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM bookmarks WHERE url = ?1 LIMIT 1",
+                params![url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Ctrl+D / star behaviour: bookmark if absent, remove if
+    /// present. Returns whether the page is bookmarked now.
+    pub fn toggle_bookmark(&self, url: &str, title: &str, created_at: i64) -> Result<bool> {
+        if !is_recordable_url(url) {
+            return Ok(false);
+        }
+        if self.is_bookmarked(url)? {
+            self.remove_bookmark_by_url(url)?;
+            Ok(false)
+        } else {
+            self.add_bookmark(url, title, "", created_at)?;
+            Ok(true)
+        }
+    }
+
+    pub fn remove_bookmark_by_url(&self, url: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?
+            > 0)
+    }
+
+    pub fn delete_bookmark(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    /// All bookmarks, oldest first (bar order).
+    pub fn bookmarks(&self) -> Result<Vec<Bookmark>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, folder, created_at FROM bookmarks
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Bookmark {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                folder: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    // -- Suggestions ---------------------------------------------
+
+    /// Address-bar suggestions for typed text: bookmarks first
+    /// (the user chose those), then history by visit count and
+    /// recency. Matches title or URL, case-insensitively, as a
+    /// substring; `%`/`_` in the query match literally. A URL
+    /// that is both bookmarked and in history appears once, as
+    /// the bookmark. Empty text returns the most-visited/recent
+    /// pages, for a just-focused address bar.
+    pub fn suggestions(&self, query: &str, limit: usize) -> Result<Vec<Suggestion>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(query.trim()));
+        let mut out: Vec<Suggestion> = Vec::new();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title FROM bookmarks
+             WHERE lower(title) LIKE lower(?1) ESCAPE '\\'
+                OR lower(url) LIKE lower(?1) ESCAPE '\\'
+             ORDER BY created_at ASC, id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
+            Ok(Suggestion {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                source: SuggestionSource::Bookmark,
+                visit_count: 0,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+        drop(stmt);
+
+        if out.len() < limit {
+            let mut stmt = self.conn.prepare(
+                "SELECT url, title, visit_count FROM history
+                 WHERE (lower(title) LIKE lower(?1) ESCAPE '\\'
+                     OR lower(url) LIKE lower(?1) ESCAPE '\\')
+                   AND url NOT IN (SELECT url FROM bookmarks)
+                 ORDER BY visit_count DESC, visited_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, (limit - out.len()) as i64], |row| {
+                Ok(Suggestion {
+                    url: row.get(0)?,
+                    title: row.get(1)?,
+                    source: SuggestionSource::History,
+                    visit_count: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    // -- Settings ------------------------------------------------
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM settings WHERE key = ?1", params![key])?
+            > 0)
+    }
+
+    /// Typed settings: stored values over [`Settings::default`].
+    /// An unparseable or zero sleep timeout falls back to the
+    /// default rather than breaking tab sleep later.
+    pub fn settings(&self) -> Result<Settings> {
+        let defaults = Settings::default();
+        let sleep = self
+            .get_setting(keys::SLEEP_TIMEOUT_MINUTES)?
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|minutes| *minutes > 0)
+            .unwrap_or(defaults.sleep_timeout_minutes);
+        let search_engine = self
+            .get_setting(keys::SEARCH_ENGINE)?
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(defaults.search_engine);
+        let theme = self
+            .get_setting(keys::THEME)?
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(defaults.theme);
+        Ok(Settings {
+            sleep_timeout_minutes: sleep,
+            search_engine,
+            theme,
+        })
+    }
+
+    pub fn set_sleep_timeout_minutes(&self, minutes: u32) -> Result<()> {
+        self.set_setting(keys::SLEEP_TIMEOUT_MINUTES, &minutes.to_string())
+    }
+
+    pub fn set_search_engine(&self, name: &str) -> Result<()> {
+        self.set_setting(keys::SEARCH_ENGINE, name)
+    }
+
+    pub fn set_theme(&self, name: &str) -> Result<()> {
+        self.set_setting(keys::THEME, name)
+    }
+}
+
+/// Escape LIKE wildcards so typed `%`/`_` match literally.
+fn escape_like(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        Store::open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_versioned() {
+        let path =
+            std::env::temp_dir().join(format!("feathertab-store-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+            store
+                .record_visit("https://example.com/", "Example", 100)
+                .unwrap();
+        }
+        // Reopening migrates nothing and keeps the data.
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+            assert_eq!(store.history_count().unwrap(), 1);
+            // Migrating again by hand is also a no-op.
+            let mut store = store;
+            store.migrate().unwrap();
+            assert_eq!(store.history_count().unwrap(), 1);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_creates_parent_directories() {
+        let dir =
+            std::env::temp_dir().join(format!("feathertab-store-test-dir-{}", std::process::id()));
+        let path = dir.join("nested/feathertab.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.history_count().unwrap(), 0);
+        drop(store);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_records_only_http_and_https() {
+        let store = store();
+        assert!(store
+            .record_visit("https://example.com/", "Example", 10)
+            .unwrap());
+        assert!(store
+            .record_visit("http://localhost:3000/", "Local", 11)
+            .unwrap());
+        for url in [
+            "about:blank",
+            "file:///tmp/fixture.html",
+            "data:text/html,hi",
+            "https://",
+            "",
+        ] {
+            assert!(
+                !store.record_visit(url, "Nope", 12).unwrap(),
+                "must not record {url}"
+            );
+        }
+        assert_eq!(store.history_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn revisit_bumps_count_and_recency_and_keeps_title() {
+        let store = store();
+        store
+            .record_visit("https://example.com/", "Example Domain", 100)
+            .unwrap();
+        store
+            .record_visit("https://example.org/", "Other", 200)
+            .unwrap();
+        // Revisit with no title yet (address committed first).
+        store.record_visit("https://example.com/", "", 300).unwrap();
+
+        let history = store.history(10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].url, "https://example.com/");
+        assert_eq!(history[0].title, "Example Domain", "empty title kept");
+        assert_eq!(history[0].visited_at, 300);
+        assert_eq!(history[0].visit_count, 2);
+
+        // A later title fills in; unknown URLs are a no-op.
+        store.record_visit("https://example.net/", "", 400).unwrap();
+        store
+            .update_history_title("https://example.net/", "Net Title")
+            .unwrap();
+        store
+            .update_history_title("https://unknown.example/", "Ghost")
+            .unwrap();
+        let history = store.history(10).unwrap();
+        assert_eq!(history[0].title, "Net Title");
+        assert_eq!(store.history_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn history_delete_and_clear() {
+        let store = store();
+        store.record_visit("https://a.example/", "A", 1).unwrap();
+        store.record_visit("https://b.example/", "B", 2).unwrap();
+        assert!(store.delete_history("https://a.example/").unwrap());
+        assert!(!store.delete_history("https://a.example/").unwrap());
+        assert_eq!(store.history_count().unwrap(), 1);
+        store.clear_history().unwrap();
+        assert_eq!(store.history_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn bookmark_crud_and_toggle() {
+        let store = store();
+        assert!(!store.is_bookmarked("https://example.com/").unwrap());
+        // Toggle on, then off.
+        assert!(store
+            .toggle_bookmark("https://example.com/", "Example", 100)
+            .unwrap());
+        assert!(store.is_bookmarked("https://example.com/").unwrap());
+        let bookmarks = store.bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].title, "Example");
+        assert_eq!(bookmarks[0].folder, "");
+        assert_eq!(bookmarks[0].created_at, 100);
+        assert!(!store
+            .toggle_bookmark("https://example.com/", "Example", 200)
+            .unwrap());
+        assert!(store.bookmarks().unwrap().is_empty());
+
+        // Non-web pages cannot be bookmarked.
+        assert!(!store.toggle_bookmark("about:blank", "", 1).unwrap());
+        assert_eq!(
+            store
+                .add_bookmark("file:///tmp/x.html", "X", "", 1)
+                .unwrap(),
+            None
+        );
+
+        // Duplicate add updates the title, never duplicates.
+        let id = store
+            .add_bookmark("https://example.org/", "Old", "", 10)
+            .unwrap()
+            .unwrap();
+        let again = store
+            .add_bookmark("https://example.org/", "New", "", 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, again);
+        let bookmarks = store.bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].title, "New");
+
+        // Same URL in another folder is a separate bookmark.
+        store
+            .add_bookmark("https://example.org/", "New", "Work", 30)
+            .unwrap();
+        assert_eq!(store.bookmarks().unwrap().len(), 2);
+        assert!(store.delete_bookmark(id).unwrap());
+        assert!(!store.delete_bookmark(id).unwrap());
+        assert!(store
+            .remove_bookmark_by_url("https://example.org/")
+            .unwrap());
+        assert!(store.bookmarks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn suggestions_match_title_and_url_bookmarks_first() {
+        let store = store();
+        store
+            .record_visit("https://example.com/docs", "Example Docs", 100)
+            .unwrap();
+        store
+            .record_visit("https://example.com/docs", "Example Docs", 200)
+            .unwrap();
+        store
+            .record_visit("https://rust-lang.org/", "Rust Programming", 300)
+            .unwrap();
+        store
+            .add_bookmark("https://example.com/", "Example Home", "", 50)
+            .unwrap();
+        // Bookmarked AND in history: appears once, as bookmark.
+        store
+            .record_visit("https://example.com/", "Example Home", 400)
+            .unwrap();
+
+        let found = store.suggestions("example", 8).unwrap();
+        let urls: Vec<&str> = found.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://example.com/", "https://example.com/docs"]
+        );
+        assert_eq!(found[0].source, SuggestionSource::Bookmark);
+        assert_eq!(found[1].source, SuggestionSource::History);
+        assert_eq!(found[1].visit_count, 2);
+
+        // Case-insensitive title match.
+        let found = store.suggestions("RUST prog", 8).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].url, "https://rust-lang.org/");
+
+        // No match, and the limit is honoured.
+        assert!(store.suggestions("zzz-no-match", 8).unwrap().is_empty());
+        assert_eq!(store.suggestions("example", 1).unwrap().len(), 1);
+        assert!(store.suggestions("example", 0).unwrap().is_empty());
+
+        // Empty query: bookmarks, then history by visits/recency.
+        let found = store.suggestions("", 8).unwrap();
+        assert_eq!(found[0].source, SuggestionSource::Bookmark);
+        assert_eq!(found.len(), 3);
+    }
+
+    #[test]
+    fn suggestions_treat_like_wildcards_literally() {
+        let store = store();
+        store
+            .record_visit("https://example.com/100%_done", "Progress", 1)
+            .unwrap();
+        store
+            .record_visit("https://example.com/other", "Other", 2)
+            .unwrap();
+        // "%" must match only the URL containing a literal %.
+        let found = store.suggestions("%", 8).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].url, "https://example.com/100%_done");
+        let found = store.suggestions("_done", 8).unwrap();
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn settings_defaults_round_trip_and_fallback() {
+        let store = store();
+        assert_eq!(store.settings().unwrap(), Settings::default());
+        assert_eq!(store.settings().unwrap().sleep_timeout_minutes, 30);
+        assert_eq!(store.settings().unwrap().search_engine, "google");
+        assert_eq!(store.settings().unwrap().theme, "dark");
+
+        store.set_sleep_timeout_minutes(15).unwrap();
+        store.set_search_engine("duckduckgo").unwrap();
+        store.set_theme("light").unwrap();
+        let settings = store.settings().unwrap();
+        assert_eq!(settings.sleep_timeout_minutes, 15);
+        assert_eq!(settings.search_engine, "duckduckgo");
+        assert_eq!(settings.theme, "light");
+
+        // Raw key-value access and delete.
+        assert_eq!(
+            store.get_setting(keys::THEME).unwrap().as_deref(),
+            Some("light")
+        );
+        assert!(store.delete_setting(keys::THEME).unwrap());
+        assert_eq!(store.settings().unwrap().theme, "dark");
+
+        // Garbage values fall back to defaults, never break.
+        store
+            .set_setting(keys::SLEEP_TIMEOUT_MINUTES, "soon")
+            .unwrap();
+        assert_eq!(store.settings().unwrap().sleep_timeout_minutes, 30);
+        store.set_setting(keys::SLEEP_TIMEOUT_MINUTES, "0").unwrap();
+        assert_eq!(store.settings().unwrap().sleep_timeout_minutes, 30);
+        store.set_setting(keys::SEARCH_ENGINE, "  ").unwrap();
+        assert_eq!(store.settings().unwrap().search_engine, "google");
+    }
+
+    #[test]
+    fn recordable_url_rules() {
+        assert!(is_recordable_url("https://example.com/"));
+        assert!(is_recordable_url("HTTP://EXAMPLE.COM/"));
+        assert!(!is_recordable_url("about:blank"));
+        assert!(!is_recordable_url("file:///tmp/fixture.html"));
+        assert!(!is_recordable_url("https://"));
+    }
+}

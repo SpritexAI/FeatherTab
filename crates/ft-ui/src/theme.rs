@@ -48,11 +48,14 @@ pub const TAB_WIDTH: f32 = 248.0;
 pub const TAB_MIN_WIDTH: f32 = 76.0;
 pub const TAB_HEIGHT: f32 = 34.0;
 pub const ADDRESS_HEIGHT: f32 = 34.0;
+pub const BOOKMARKS_BAR_HEIGHT: f32 = 30.0;
+pub const SUGGESTION_ROW_HEIGHT: f32 = 40.0;
 pub const ICON_BUTTON_SIZE: f32 = 32.0;
 
 pub const RADIUS_TAB: u8 = 10;
 pub const RADIUS_ADDRESS: u8 = 17;
 pub const RADIUS_BUTTON: u8 = 8;
+pub const RADIUS_DROPDOWN: u8 = 12;
 
 pub fn font_tab() -> FontId {
     FontId::new(13.0, FontFamily::Proportional)
@@ -60,6 +63,14 @@ pub fn font_tab() -> FontId {
 
 pub fn font_address() -> FontId {
     FontId::new(13.5, FontFamily::Proportional)
+}
+
+pub fn font_bookmark() -> FontId {
+    FontId::new(12.5, FontFamily::Proportional)
+}
+
+pub fn font_suggestion() -> FontId {
+    FontId::new(13.0, FontFamily::Proportional)
 }
 
 pub fn font_hint() -> FontId {

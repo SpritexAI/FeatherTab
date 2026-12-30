@@ -8,4 +8,4 @@
 mod chrome;
 pub mod theme;
 
-pub use chrome::{Chrome, ChromeAction};
+pub use chrome::{Chrome, ChromeAction, ChromeData};
