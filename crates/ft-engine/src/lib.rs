@@ -116,6 +116,65 @@ pub enum EngineEventKind {
     PermissionDismissed {
         request_id: u64,
     },
+    /// A download is about to start. Nothing is written until
+    /// the shell answers with [`Engine::continue_download`]
+    /// (choosing the path — sanitizing the suggested name and
+    /// avoiding collisions is the shell's/core's job) or
+    /// [`Engine::cancel_download`]. Ignoring the request
+    /// cancels the download.
+    DownloadRequested(DownloadRequest),
+    /// Progress or final state of a download. Always arrives
+    /// after its [`Self::DownloadRequested`], even when CEF
+    /// reported progress first — early updates are buffered
+    /// in the engine and flushed in order.
+    DownloadUpdated(DownloadUpdate),
+}
+
+/// A download waiting for the shell to choose its path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRequest {
+    /// Engine-wide id; answer with
+    /// [`Engine::continue_download`] or
+    /// [`Engine::cancel_download`].
+    pub download_id: u64,
+    pub url: String,
+    /// CEF's suggested filename. Untrusted: it can carry
+    /// directory components from a hostile
+    /// `Content-Disposition`; sanitize before use.
+    pub suggested_name: String,
+    /// Total bytes, or -1 when the server did not say.
+    pub total_bytes: i64,
+}
+
+/// Where one download stands, mapped from CEF's item flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadState {
+    InProgress,
+    Complete,
+    Cancelled,
+    Interrupted,
+}
+
+impl DownloadState {
+    pub fn is_terminal(self) -> bool {
+        self != Self::InProgress
+    }
+}
+
+/// One progress report for one download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadUpdate {
+    pub download_id: u64,
+    pub url: String,
+    pub suggested_name: String,
+    /// Path CEF is writing to (empty before it starts).
+    pub full_path: String,
+    pub received_bytes: i64,
+    /// Total bytes, or -1 when unknown.
+    pub total_bytes: i64,
+    /// CEF's own percent, -1 when unknown.
+    pub percent_complete: i32,
+    pub state: DownloadState,
 }
 
 /// A permission a page asked for, mapped from CEF's permission
@@ -312,6 +371,86 @@ fn pending_permissions() -> &'static Mutex<HashMap<u64, PendingPermission>> {
 
 /// Register a pending request and hand the shell its event.
 /// Returns the request id.
+/// One download known to the engine: the callbacks CEF gave
+/// us and whether the shell has been told about it yet.
+///
+/// CEF may report progress (`on_download_updated`) before it
+/// asks where the file goes (`on_before_download`), so an
+/// entry can exist before its request event is sent; those
+/// early updates are buffered and flushed right after the
+/// request, keeping the shell's event order sane.
+struct DownloadEntry {
+    browser: BrowserId,
+    /// CEF's per-download id, the key updates arrive under.
+    cef_id: u32,
+    /// Waiting for the shell's path. Dropping it without
+    /// executing cancels the download (CEF's contract).
+    before_callback: Option<BeforeDownloadCallback>,
+    /// Latest item callback; `cancel()` on it stops an
+    /// in-progress download.
+    item_callback: Option<DownloadItemCallback>,
+    requested_sent: bool,
+    buffered_updates: Vec<DownloadUpdate>,
+    /// A terminal update is buffered: the entry is dropped
+    /// once the request and its updates have been flushed.
+    terminal_buffered: bool,
+}
+
+static DOWNLOADS: OnceLock<Mutex<HashMap<u64, DownloadEntry>>> = OnceLock::new();
+static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn downloads() -> &'static Mutex<HashMap<u64, DownloadEntry>> {
+    DOWNLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The engine id for CEF download `cef_id` on `browser`,
+/// creating the entry on first sight. CEF ids are only
+/// meaningful per browser session, so the pair is the key;
+/// engine ids are never reused.
+fn download_entry_id(browser: BrowserId, cef_id: u32) -> u64 {
+    let mut entries = downloads().lock().unwrap();
+    if let Some((id, _)) = entries
+        .iter()
+        .find(|(_, entry)| entry.browser == browser && entry.cef_id == cef_id)
+    {
+        return *id;
+    }
+    let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+    entries.insert(
+        id,
+        DownloadEntry {
+            browser,
+            cef_id,
+            before_callback: None,
+            item_callback: None,
+            requested_sent: false,
+            buffered_updates: Vec::new(),
+            terminal_buffered: false,
+        },
+    );
+    id
+}
+
+/// Map a CEF download item's flags onto our state. Terminal
+/// flags win over in-progress; a valid item that is none of
+/// complete/cancelled/interrupted is still going.
+/// A CEF-owned string as an owned Rust string.
+fn userfree_string(value: CefStringUserfree) -> String {
+    CefString::from(&value).to_string()
+}
+
+fn download_state(item: &DownloadItem) -> DownloadState {
+    if item.is_complete() != 0 {
+        DownloadState::Complete
+    } else if item.is_canceled() != 0 {
+        DownloadState::Cancelled
+    } else if item.is_interrupted() != 0 {
+        DownloadState::Interrupted
+    } else {
+        DownloadState::InProgress
+    }
+}
+
 fn register_permission(
     tx: &EventTx,
     browser: BrowserId,
@@ -500,6 +639,10 @@ wrap_client! {
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(EnginePermissionHandler::new(self.id, self.tx.clone()))
         }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(EngineDownloadHandler::new(self.id, self.tx.clone()))
+        }
     }
 }
 
@@ -630,6 +773,134 @@ wrap_permission_handler! {
                     self.id,
                     EngineEventKind::PermissionDismissed { request_id },
                 );
+            }
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct EngineDownloadHandler {
+        id: BrowserId,
+        tx: EventTx,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> i32 {
+            // Every download proceeds to on_before_download,
+            // where the shell chooses the path. Returning 0
+            // would cancel it outright.
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> i32 {
+            // Returning 1 promises the callback will be
+            // executed (continue) or dropped (cancel) once the
+            // shell answers. Without a callback there is
+            // nothing to promise: return 0 and CEF's default
+            // handling (cancel, Alloy style) applies.
+            let (Some(item), Some(callback)) = (download_item, callback) else {
+                return 0;
+            };
+            let download_id = download_entry_id(self.id, item.id());
+            let suggested_name = suggested_name
+                .map(CefString::to_string)
+                .unwrap_or_else(|| userfree_string(item.suggested_file_name()));
+            let request = DownloadRequest {
+                download_id,
+                url: userfree_string(item.url()),
+                suggested_name,
+                total_bytes: item.total_bytes(),
+            };
+            let (buffered, terminal) = {
+                let mut entries = downloads().lock().unwrap();
+                match entries.get_mut(&download_id) {
+                    Some(entry) => {
+                        entry.before_callback = Some(callback.clone());
+                        entry.requested_sent = true;
+                        (
+                            std::mem::take(&mut entry.buffered_updates),
+                            entry.terminal_buffered,
+                        )
+                    }
+                    None => (Vec::new(), false),
+                }
+            };
+            send(
+                &self.tx,
+                self.id,
+                EngineEventKind::DownloadRequested(request),
+            );
+            for update in buffered {
+                send(&self.tx, self.id, EngineEventKind::DownloadUpdated(update));
+            }
+            if terminal {
+                downloads().lock().unwrap().remove(&download_id);
+            }
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else {
+                return;
+            };
+            let download_id = download_entry_id(self.id, item.id());
+            let update = DownloadUpdate {
+                download_id,
+                url: userfree_string(item.url()),
+                suggested_name: userfree_string(item.suggested_file_name()),
+                full_path: userfree_string(item.full_path()),
+                received_bytes: item.received_bytes(),
+                total_bytes: item.total_bytes(),
+                percent_complete: item.percent_complete(),
+                state: download_state(item),
+            };
+            let terminal = update.state.is_terminal();
+            let send_now = {
+                let mut entries = downloads().lock().unwrap();
+                match entries.get_mut(&download_id) {
+                    Some(entry) => {
+                        if let Some(callback) = callback {
+                            entry.item_callback = Some(callback.clone());
+                        }
+                        if entry.requested_sent {
+                            true
+                        } else {
+                            // Progress before the request: hold
+                            // it until the shell knows the
+                            // download exists.
+                            entry.terminal_buffered |= terminal;
+                            entry.buffered_updates.push(update.clone());
+                            false
+                        }
+                    }
+                    None => false,
+                }
+            };
+            if send_now {
+                send(
+                    &self.tx,
+                    self.id,
+                    EngineEventKind::DownloadUpdated(update),
+                );
+                if terminal {
+                    downloads().lock().unwrap().remove(&download_id);
+                }
             }
         }
     }
@@ -1033,6 +1304,51 @@ impl Engine {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Start a requested download, writing to `path` (the
+    /// shell chose it: download directory + sanitized,
+    /// collision-free name). No save dialog. Returns false
+    /// when the download is unknown or already answered.
+    pub fn continue_download(&self, download_id: u64, path: &std::path::Path) -> bool {
+        let callback = downloads()
+            .lock()
+            .unwrap()
+            .get_mut(&download_id)
+            .and_then(|entry| entry.before_callback.take());
+        match callback {
+            Some(callback) => {
+                callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancel a download: a not-yet-started one by dropping
+    /// its before-download callback unexecuted (CEF's cancel
+    /// contract), an in-progress one through its item
+    /// callback. The cancelled state still arrives as a
+    /// [`EngineEventKind::DownloadUpdated`]. Returns false
+    /// when the download is unknown or already finished.
+    pub fn cancel_download(&self, download_id: u64) -> bool {
+        let (before, item) = {
+            let mut entries = downloads().lock().unwrap();
+            match entries.get_mut(&download_id) {
+                Some(entry) => (entry.before_callback.take(), entry.item_callback.clone()),
+                None => return false,
+            }
+        };
+        if before.is_some() {
+            // Dropping `before` here cancels the download.
+            drop(before);
+            true
+        } else if let Some(item) = item {
+            item.cancel();
+            true
+        } else {
+            false
         }
     }
 
