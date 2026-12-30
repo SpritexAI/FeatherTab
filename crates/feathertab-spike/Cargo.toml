@@ -1,0 +1,13 @@
+[package]
+name = "feathertab-spike"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Feasibility spike: egui toolbar with an embedded CEF page on X11. Not the browser."
+
+[dependencies]
+cef = "=158.1.1"
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "default_fonts"] }
+raw-window-handle = "0.6"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
