@@ -63,6 +63,11 @@ pub struct ChromeData<'a> {
     pub ram_bytes: Option<u64>,
     /// How many tabs are asleep right now.
     pub asleep_count: usize,
+    /// Back is available: the page's own history, or the shell
+    /// can return to the New Tab page this tab came from.
+    pub can_go_back: bool,
+    /// Forward is available, likewise.
+    pub can_go_forward: bool,
 }
 
 /// Chrome-local state: what is being typed, and the hint shown
@@ -333,10 +338,10 @@ impl Chrome {
             .frame(frame)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if icon_button(ui, palette, Icon::Back, tab.can_go_back, "Back") {
+                    if icon_button(ui, palette, Icon::Back, data.can_go_back, "Back") {
                         actions.push(ChromeAction::Back);
                     }
-                    if icon_button(ui, palette, Icon::Forward, tab.can_go_forward, "Forward") {
+                    if icon_button(ui, palette, Icon::Forward, data.can_go_forward, "Forward") {
                         actions.push(ChromeAction::Forward);
                     }
                     if tab.loading {

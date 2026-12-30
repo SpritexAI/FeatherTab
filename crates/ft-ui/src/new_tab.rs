@@ -103,6 +103,10 @@ impl NewTab {
                 self.saved_texts.retain(|(id, _)| *id != previous);
                 self.saved_texts
                     .push((previous, std::mem::take(&mut self.text)));
+                // Closed tabs never come back; cap the memory.
+                if self.saved_texts.len() > 32 {
+                    self.saved_texts.remove(0);
+                }
             }
             self.text = self
                 .saved_texts

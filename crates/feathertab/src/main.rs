@@ -49,7 +49,7 @@
 //!   the tab set / active tab / load state changes (screenshot
 //!   timing in tests)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use ft_core::{
@@ -104,6 +104,15 @@ struct Shell {
     /// changes and no address callback fires — still counts
     /// once, at load end.
     recorded_this_load: HashMap<TabId, bool>,
+    /// Tabs whose first page came from the New Tab page: Back
+    /// past the start of the CEF history returns there, the
+    /// way other browsers treat their new tab page. (The New
+    /// Tab page has no CEF browser, so it cannot be a real
+    /// history entry.)
+    back_to_new_tab: HashSet<TabId>,
+    /// After going Back to the New Tab page, where Forward
+    /// returns to.
+    forward_from_new_tab: HashMap<TabId, String>,
     tabs: Tabs,
     chrome: Chrome,
     new_tab: NewTab,
@@ -232,6 +241,8 @@ impl Shell {
             last_ram_sample: None,
             last_recorded: HashMap::new(),
             recorded_this_load: HashMap::new(),
+            back_to_new_tab: HashSet::new(),
+            forward_from_new_tab: HashMap::new(),
             tabs,
             chrome: Chrome::new(&start_url),
             new_tab: NewTab::new(),
@@ -324,6 +335,8 @@ impl Shell {
         };
         self.engine.close_browser(BrowserId(outcome.closed_id.0));
         self.browser_retry_at.remove(&outcome.closed_id);
+        self.back_to_new_tab.remove(&outcome.closed_id);
+        self.forward_from_new_tab.remove(&outcome.closed_id);
         self.last_recorded.remove(&outcome.closed_id);
         self.recorded_this_load.remove(&outcome.closed_id);
         eprintln!(
@@ -553,6 +566,10 @@ impl Shell {
             eprintln!("[feathertab] tab {} -> New Tab page", active_id.0);
             return;
         }
+        if self.tabs.active().is_new_tab() {
+            self.back_to_new_tab.insert(active_id);
+            self.forward_from_new_tab.remove(&active_id);
+        }
         if self.tabs.active().asleep {
             self.tabs.wake(active_id, self.now_secs());
         }
@@ -576,6 +593,32 @@ impl Shell {
             self.sync_window_title(ctx);
         }
         eprintln!("[feathertab] tab {} navigate {url}", active_id.0);
+    }
+
+    /// Back: the page's own history first; past its start, a
+    /// tab that came from the New Tab page returns there.
+    fn go_back(&mut self, ctx: &egui::Context) {
+        let active_id = self.tabs.active().id;
+        if self.tabs.active().can_go_back {
+            self.engine.go_back(BrowserId(active_id.0));
+        } else if self.back_to_new_tab.remove(&active_id) {
+            let url = self.tabs.active().url.clone();
+            self.forward_from_new_tab.insert(active_id, url);
+            self.navigate_active(ctx, NEW_TAB_URL);
+        }
+    }
+
+    /// Forward: from the New Tab page back to the page Back
+    /// came from, otherwise the page's own history.
+    fn go_forward(&mut self, ctx: &egui::Context) {
+        let active_id = self.tabs.active().id;
+        if self.tabs.active().is_new_tab() {
+            if let Some(url) = self.forward_from_new_tab.get(&active_id).cloned() {
+                self.navigate_active(ctx, &url);
+            }
+        } else if self.tabs.active().can_go_forward {
+            self.engine.go_forward(BrowserId(active_id.0));
+        }
     }
 
     /// Dark/light toggle: flip the setting, repaint in the new
@@ -622,8 +665,8 @@ impl Shell {
         for action in actions {
             let active = self.active_browser();
             match action {
-                ChromeAction::Back => self.engine.go_back(active),
-                ChromeAction::Forward => self.engine.go_forward(active),
+                ChromeAction::Back => self.go_back(ctx),
+                ChromeAction::Forward => self.go_forward(ctx),
                 ChromeAction::Reload => self.engine.reload(active),
                 ChromeAction::Stop => self.engine.stop_load(active),
                 ChromeAction::Navigate(url) => self.navigate_active(ctx, &url),
@@ -1083,6 +1126,13 @@ impl eframe::App for Shell {
             current_bookmarked: self.current_bookmarked(),
             ram_bytes: self.ram_bytes,
             asleep_count: self.tabs.asleep_count(),
+            can_go_back: self.tabs.active().can_go_back
+                || self.back_to_new_tab.contains(&self.tabs.active().id),
+            can_go_forward: self.tabs.active().can_go_forward
+                || (self.tabs.active().is_new_tab()
+                    && self
+                        .forward_from_new_tab
+                        .contains_key(&self.tabs.active().id)),
         };
         let actions = self.chrome.show(ui, &self.tabs, &data);
         self.run_chrome_actions(&ctx, actions);
