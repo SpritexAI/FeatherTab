@@ -457,8 +457,16 @@ impl Chrome {
                     }
                 }
                 if self.address_focused && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    if self.suggestion_selected.is_some() || !data.suggestions.is_empty() {
-                        // First Esc only closes the dropdown.
+                    // The dropdown is open only while it is not
+                    // dismissed; suggestions stay non-empty after
+                    // dismissal, so keying off them alone would
+                    // trap every later Esc in the dismiss branch.
+                    let dropdown_open = !self.suggestions_dismissed
+                        && !self.address_text.trim().is_empty()
+                        && !data.suggestions.is_empty();
+                    if dropdown_open {
+                        // First Esc only closes the dropdown; the
+                        // next one exits address editing below.
                         self.suggestion_selected = None;
                         self.suggestions_dismissed = true;
                     } else {

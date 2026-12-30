@@ -55,6 +55,12 @@ struct Shell {
     /// Last URL recorded to history per tab, so repeated
     /// address-change callbacks for one navigation count once.
     last_recorded: HashMap<TabId, String>,
+    /// Whether the tab's current load already produced a
+    /// history record. Reset when a load starts, so a reload
+    /// or same-URL navigation — where the address never
+    /// changes and no address callback fires — still counts
+    /// once, at load end.
+    recorded_this_load: HashMap<TabId, bool>,
     tabs: Tabs,
     chrome: Chrome,
     parent_xid: Option<u64>,
@@ -120,6 +126,7 @@ impl Shell {
             bookmarks,
             settings,
             last_recorded: HashMap::new(),
+            recorded_this_load: HashMap::new(),
             tabs: Tabs::new(start_url.clone()),
             chrome: Chrome::new(&start_url),
             parent_xid,
@@ -194,6 +201,7 @@ impl Shell {
         self.engine.close_browser(BrowserId(outcome.closed_id.0));
         self.browser_retry_at.remove(&outcome.closed_id);
         self.last_recorded.remove(&outcome.closed_id);
+        self.recorded_this_load.remove(&outcome.closed_id);
         eprintln!(
             "[feathertab] closed tab {}{}",
             outcome.closed_id.0,
@@ -252,6 +260,7 @@ impl Shell {
                             match store.record_visit(&url, &title, unix_now()) {
                                 Ok(true) => {
                                     self.last_recorded.insert(id, url);
+                                    self.recorded_this_load.insert(id, true);
                                 }
                                 Ok(false) => {}
                                 Err(error) => {
@@ -269,11 +278,37 @@ impl Shell {
                     can_go_back,
                     can_go_forward,
                 } => {
+                    if loading {
+                        // A new navigation starts: it gets its
+                        // own history record even if it lands on
+                        // the same URL as the last one.
+                        self.recorded_this_load.insert(id, false);
+                    }
                     self.tabs
                         .on_loading_changed(id, loading, can_go_back, can_go_forward);
                 }
                 EngineEventKind::LoadEnded { http_status } => {
                     eprintln!("[feathertab] tab {} load ended, HTTP {http_status}", id.0);
+                    // Reload / same-URL navigation: the address
+                    // never changed, so no address callback
+                    // recorded this visit. Record it here, once
+                    // per load. HTTP 0 means no response (error
+                    // page), which is not a visit.
+                    if http_status > 0 && self.recorded_this_load.get(&id) == Some(&false) {
+                        if let (Some(store), Some(tab)) = (&self.store, self.tabs.get(id)) {
+                            let (url, title) = (tab.url.clone(), tab.title.clone());
+                            match store.record_visit(&url, &title, unix_now()) {
+                                Ok(true) => {
+                                    self.last_recorded.insert(id, url);
+                                    self.recorded_this_load.insert(id, true);
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    eprintln!("[feathertab] history write failed: {error}");
+                                }
+                            }
+                        }
+                    }
                 }
                 EngineEventKind::LoadError { code, url } => {
                     eprintln!("[feathertab] tab {} load error {code}: {url}", id.0);
