@@ -11,6 +11,13 @@
 //! - Engine callbacks are addressed by tab id, not "the active
 //!   tab": an inactive tab keeps loading and updating its own
 //!   title/address/state without touching the tab being viewed.
+//!
+//! Tab sleep lives here too: which tabs may sleep, and the
+//! asleep/wake transitions, are pure decisions over an explicit
+//! clock (seconds, supplied by the shell), so the strongest
+//! tests in the workspace cover the headline feature without UI
+//! or CEF. The shell owns the side effects — sleeping closes the
+//! tab's CEF browser, waking recreates it at the saved URL.
 
 /// Stable identity for a tab within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -31,6 +38,24 @@ pub struct Tab {
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// Pinned tabs never sleep (REQUIREMENT.md).
+    pub pinned: bool,
+    /// Asleep: no CEF browser exists for this tab; only the
+    /// saved `url`/`title` above remain. Clicking wakes it and
+    /// the shell recreates the browser at `url`.
+    pub asleep: bool,
+    /// The page is playing audio; audible tabs never sleep.
+    /// CEF exposes no audible-state callback in the bindings we
+    /// use (only an audio *capture* handler, which would divert
+    /// the sound away from the user), so the engine does not set
+    /// this yet — the exemption is modelled and tested here so
+    /// wiring a future signal is a one-line change.
+    pub audible: bool,
+    /// Clock second (shell-supplied, monotonic) when this tab
+    /// was last active or opened. Inactivity is measured from
+    /// here; the active tab is stamped continuously and is
+    /// never a sleep candidate regardless.
+    pub last_active_secs: u64,
 }
 
 impl Tab {
@@ -43,6 +68,10 @@ impl Tab {
             loading: false,
             can_go_back: false,
             can_go_forward: false,
+            pinned: false,
+            asleep: false,
+            audible: false,
+            last_active_secs: 0,
         }
     }
 
@@ -96,6 +125,10 @@ pub struct Tabs {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    /// Latest clock second the shell reported. Open/activate
+    /// stamp tabs from it, so callers only thread time through
+    /// [`Tabs::note_activity`] / [`Tabs::sleep_candidates`].
+    clock_secs: u64,
 }
 
 impl Tabs {
@@ -105,6 +138,7 @@ impl Tabs {
             tabs: vec![Tab::new(TabId(1), url)],
             active: 0,
             next_id: 2,
+            clock_secs: 0,
         }
     }
 
@@ -149,8 +183,13 @@ impl Tabs {
     /// Open a new tab at `url` (appended at the end, like Ctrl+T)
     /// and make it active. Returns its id.
     pub fn open(&mut self, url: impl Into<String>) -> TabId {
+        // The outgoing tab was active until now; its inactivity
+        // clock starts at this switch, not when it was opened.
+        self.tabs[self.active].last_active_secs = self.clock_secs;
         let id = self.fresh_id();
-        self.tabs.push(Tab::new(id, url));
+        let mut tab = Tab::new(id, url);
+        tab.last_active_secs = self.clock_secs;
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         id
     }
@@ -159,7 +198,10 @@ impl Tabs {
     /// background popup / Ctrl+click). Returns its id.
     pub fn open_background(&mut self, url: impl Into<String>) -> TabId {
         let id = self.fresh_id();
-        self.tabs.push(Tab::new(id, url));
+        let mut tab = Tab::new(id, url);
+        // A background tab's inactivity runs from when it opened.
+        tab.last_active_secs = self.clock_secs;
+        self.tabs.push(tab);
         id
     }
 
@@ -180,12 +222,14 @@ impl Tabs {
             let closed_id = self.tabs[0].id;
             let replacement_id = self.fresh_id();
             self.tabs[0] = Tab::new(replacement_id, fresh_url);
+            self.tabs[0].last_active_secs = self.clock_secs;
             self.active = 0;
             return Some(CloseOutcome {
                 closed_id,
                 replacement_id: Some(replacement_id),
             });
         }
+        self.tabs[self.active].last_active_secs = self.clock_secs;
         let closed = self.tabs.remove(index);
         if index < self.active {
             self.active -= 1;
@@ -195,6 +239,7 @@ impl Tabs {
         }
         // index == active (not last): the right neighbour slides
         // into `active`. index > active: nothing moves.
+        self.tabs[self.active].last_active_secs = self.clock_secs;
         Some(CloseOutcome {
             closed_id: closed.id,
             replacement_id: None,
@@ -211,8 +256,19 @@ impl Tabs {
     /// a stale UI click can never panic the shell.
     pub fn activate(&mut self, index: usize) {
         if index < self.tabs.len() {
+            self.set_active(index);
+        }
+    }
+
+    /// Switch the active tab, stamping both sides with the
+    /// clock: the outgoing tab's inactivity starts now, the
+    /// incoming one is active now.
+    fn set_active(&mut self, index: usize) {
+        if index != self.active {
+            self.tabs[self.active].last_active_secs = self.clock_secs;
             self.active = index;
         }
+        self.tabs[self.active].last_active_secs = self.clock_secs;
     }
 
     /// Make the tab with `id` active. Returns false if there is
@@ -220,7 +276,7 @@ impl Tabs {
     pub fn activate_by_id(&mut self, id: TabId) -> bool {
         match self.index_of(id) {
             Some(index) => {
-                self.active = index;
+                self.set_active(index);
                 true
             }
             None => false,
@@ -229,12 +285,123 @@ impl Tabs {
 
     /// Ctrl+Tab: activate the next tab, wrapping at the end.
     pub fn cycle_next(&mut self) {
-        self.active = (self.active + 1) % self.tabs.len();
+        let next = (self.active + 1) % self.tabs.len();
+        self.set_active(next);
     }
 
     /// Ctrl+Shift+Tab: activate the previous tab, wrapping.
     pub fn cycle_prev(&mut self) {
-        self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        let prev = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        self.set_active(prev);
+    }
+
+    // -- Tab sleep -------------------------------------------------
+    //
+    // Decisions only; the shell closes/recreates CEF browsers.
+    // A tab may sleep when it is inactive, awake, unpinned,
+    // silent and not loading. The active tab never sleeps.
+
+    /// Report the current clock second and stamp the active
+    /// tab with it. The shell calls this about once a second;
+    /// open/switch stamping uses the latest reported clock.
+    pub fn note_activity(&mut self, now_secs: u64) {
+        self.clock_secs = now_secs;
+        self.tabs[self.active].last_active_secs = now_secs;
+    }
+
+    fn may_sleep(&self, index: usize) -> bool {
+        let tab = &self.tabs[index];
+        index != self.active && !tab.asleep && !tab.pinned && !tab.audible && !tab.loading
+    }
+
+    /// Tabs whose inactivity reached `timeout_secs` and may
+    /// sleep now. A timeout of 0 disables automatic sleep
+    /// (manual sleep still works). Inactivity is measured from
+    /// when the tab was last active or opened.
+    pub fn sleep_candidates(&mut self, now_secs: u64, timeout_secs: u64) -> Vec<TabId> {
+        self.note_activity(now_secs);
+        if timeout_secs == 0 {
+            return Vec::new();
+        }
+        (0..self.tabs.len())
+            .filter(|&index| {
+                self.may_sleep(index)
+                    && now_secs.saturating_sub(self.tabs[index].last_active_secs) >= timeout_secs
+            })
+            .map(|index| self.tabs[index].id)
+            .collect()
+    }
+
+    /// Put one tab to sleep, keeping its saved URL/title.
+    /// Refuses (returns false) for the active tab and for
+    /// pinned/audible/loading/already-asleep tabs, so a stale
+    /// candidate list can never sleep the wrong tab.
+    pub fn sleep_tab(&mut self, id: TabId) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        if !self.may_sleep(index) {
+            return false;
+        }
+        self.tabs[index].asleep = true;
+        self.tabs[index].loading = false;
+        self.tabs[index].audible = false;
+        true
+    }
+
+    /// Manual "sleep inactive tabs now" (Ctrl+Shift+S): every
+    /// tab that may sleep, regardless of the timeout. Returns
+    /// the tabs actually put to sleep.
+    pub fn sleep_inactive(&mut self, now_secs: u64) -> Vec<TabId> {
+        self.note_activity(now_secs);
+        let ids: Vec<TabId> = (0..self.tabs.len())
+            .filter(|&index| self.may_sleep(index))
+            .map(|index| self.tabs[index].id)
+            .collect();
+        ids.into_iter().filter(|id| self.sleep_tab(*id)).collect()
+    }
+
+    /// Wake a sleeping tab: it is awake and active-now again;
+    /// the shell recreates its browser at the saved URL.
+    /// Returns false when the tab was not asleep.
+    pub fn wake(&mut self, id: TabId, now_secs: u64) -> bool {
+        self.clock_secs = now_secs;
+        let Some(tab) = self.tab_mut(id) else {
+            return false;
+        };
+        if !tab.asleep {
+            return false;
+        }
+        tab.asleep = false;
+        tab.last_active_secs = now_secs;
+        true
+    }
+
+    pub fn asleep_count(&self) -> usize {
+        self.tabs.iter().filter(|tab| tab.asleep).count()
+    }
+
+    /// Pin/unpin a tab. Pinned tabs never sleep. Pinning a
+    /// sleeping tab wakes it — a pinned tab is one the user
+    /// wants kept alive, not a saved URL. Returns the new
+    /// pinned state, or `None` for an unknown id.
+    pub fn toggle_pinned(&mut self, id: TabId) -> Option<bool> {
+        let tab = self.tab_mut(id)?;
+        tab.pinned = !tab.pinned;
+        if tab.pinned {
+            tab.asleep = false;
+        }
+        Some(tab.pinned)
+    }
+
+    /// Engine audible-state report (see [`Tab::audible`] for why
+    /// nothing calls this yet).
+    pub fn on_audible_changed(&mut self, id: TabId, audible: bool) {
+        if let Some(tab) = self.tab_mut(id) {
+            if !tab.asleep {
+                tab.audible = audible;
+            }
+        }
     }
 
     // -- Engine callbacks, addressed by tab id. A callback for a
@@ -247,13 +414,20 @@ impl Tabs {
 
     pub fn on_title_changed(&mut self, id: TabId, title: String) {
         if let Some(tab) = self.tab_mut(id) {
-            tab.title = title;
+            if !tab.asleep {
+                tab.title = title;
+            }
         }
     }
 
     pub fn on_address_changed(&mut self, id: TabId, url: String) {
         if let Some(tab) = self.tab_mut(id) {
-            tab.url = url;
+            // An asleep tab's saved URL is its wake target; a
+            // late callback from the closing browser must not
+            // overwrite it.
+            if !tab.asleep {
+                tab.url = url;
+            }
         }
     }
 
@@ -271,6 +445,9 @@ impl Tabs {
         can_go_forward: bool,
     ) {
         if let Some(tab) = self.tab_mut(id) {
+            if tab.asleep {
+                return;
+            }
             tab.loading = loading;
             tab.can_go_back = can_go_back;
             tab.can_go_forward = can_go_forward;
@@ -477,5 +654,159 @@ mod tests {
         assert_eq!(tabs.active().title, "");
         assert_eq!(tabs.active().url, "https://one.example/");
         assert_eq!(tabs.get(all[2]).unwrap().title, "");
+    }
+    // -- Tab sleep -------------------------------------------------
+
+    /// Three tabs opened at t=0/10/20, third active, clock at 20.
+    fn sleepy_tabs() -> (Tabs, Vec<TabId>) {
+        let mut tabs = Tabs::new("https://one.example/");
+        tabs.note_activity(0);
+        tabs.note_activity(10);
+        tabs.open("https://two.example/");
+        tabs.note_activity(20);
+        tabs.open("https://three.example/");
+        let all = ids(&tabs);
+        (tabs, all)
+    }
+
+    #[test]
+    fn inactive_tabs_sleep_after_timeout_active_never_does() {
+        let (mut tabs, all) = sleepy_tabs();
+        // t=100, timeout 90: tab1 inactive since 10 (90s, due),
+        // tab2 inactive since 20 (80s, not yet), tab3 active.
+        assert_eq!(tabs.sleep_candidates(100, 90), vec![all[0]]);
+        assert!(tabs.sleep_tab(all[0]));
+        assert!(tabs.get(all[0]).unwrap().asleep);
+        assert_eq!(tabs.asleep_count(), 1);
+        // Already asleep: not a candidate again, cannot re-sleep.
+        assert_eq!(tabs.sleep_candidates(1000, 90), vec![all[1]]);
+        assert!(!tabs.sleep_tab(all[0]));
+        // The active tab never sleeps, however old, and a direct
+        // sleep request for it is refused.
+        assert!(!tabs.sleep_tab(all[2]));
+        assert!(!tabs.active().asleep);
+        // Timeout 0 disables automatic sleep.
+        assert!(tabs.sleep_candidates(100_000, 0).is_empty());
+    }
+
+    #[test]
+    fn inactivity_runs_from_last_switch_not_from_open() {
+        let (mut tabs, all) = sleepy_tabs();
+        // View tab1 again at t=500, leave at t=600.
+        tabs.note_activity(500);
+        tabs.activate(0);
+        tabs.note_activity(600);
+        tabs.activate(2);
+        // At t=650 with a 90s timeout tab1 has been inactive
+        // 50s — awake — even though it opened at t=0.
+        let due = tabs.sleep_candidates(650, 90);
+        assert!(!due.contains(&all[0]), "recently viewed tab stays awake");
+        assert!(due.contains(&all[1]), "tab2 untouched since t=20 sleeps");
+        // At t=690 tab1 reaches 90s inactive and is due.
+        assert!(tabs.sleep_candidates(690, 90).contains(&all[0]));
+    }
+
+    #[test]
+    fn background_tab_inactivity_runs_from_open() {
+        let mut tabs = Tabs::new("https://one.example/");
+        tabs.note_activity(100);
+        let bg = tabs.open_background("https://bg.example/");
+        assert!(tabs.sleep_candidates(189, 90).is_empty());
+        assert_eq!(tabs.sleep_candidates(190, 90), vec![bg]);
+    }
+
+    #[test]
+    fn pinned_audible_and_loading_tabs_are_exempt() {
+        let (mut tabs, all) = sleepy_tabs();
+        assert_eq!(tabs.toggle_pinned(all[0]), Some(true));
+        tabs.on_audible_changed(all[1], true);
+        // Both inactive tabs exempt, however long.
+        assert!(tabs.sleep_candidates(100_000, 90).is_empty());
+        assert!(!tabs.sleep_tab(all[0]), "pinned refuses direct sleep");
+        assert!(!tabs.sleep_tab(all[1]), "audible refuses direct sleep");
+        // Manual sleep respects the same exemptions.
+        assert!(tabs.sleep_inactive(100_000).is_empty());
+        // Unpin + silence: both become candidates again.
+        assert_eq!(tabs.toggle_pinned(all[0]), Some(false));
+        tabs.on_audible_changed(all[1], false);
+        assert_eq!(tabs.sleep_candidates(100_000, 90), vec![all[0], all[1]]);
+        // A loading tab is not slept mid-load.
+        tabs.on_loading_changed(all[0], true, false, false);
+        assert_eq!(tabs.sleep_candidates(100_000, 90), vec![all[1]]);
+        assert!(!tabs.sleep_tab(all[0]));
+    }
+
+    #[test]
+    fn manual_sleep_sleeps_all_inactive_now() {
+        let (mut tabs, all) = sleepy_tabs();
+        // No waiting for the timeout.
+        assert_eq!(tabs.sleep_inactive(21), vec![all[0], all[1]]);
+        assert_eq!(tabs.asleep_count(), 2);
+        assert!(!tabs.active().asleep);
+        // Nothing left to sleep.
+        assert!(tabs.sleep_inactive(22).is_empty());
+    }
+
+    #[test]
+    fn sleeping_keeps_url_and_title_and_ignores_late_callbacks() {
+        let (mut tabs, all) = sleepy_tabs();
+        tabs.on_title_changed(all[0], "One".to_owned());
+        tabs.on_address_changed(all[0], "https://one.example/landed".to_owned());
+        assert!(tabs.sleep_tab(all[0]));
+        // Late callbacks from the closing browser are dropped.
+        tabs.on_title_changed(all[0], "Ghost".to_owned());
+        tabs.on_address_changed(all[0], "https://ghost.example/".to_owned());
+        tabs.on_loading_changed(all[0], true, true, true);
+        let tab = tabs.get(all[0]).unwrap();
+        assert_eq!(tab.title, "One");
+        assert_eq!(tab.url, "https://one.example/landed");
+        assert!(!tab.loading);
+        assert_eq!(tab.display_title(), "One");
+    }
+
+    #[test]
+    fn wake_restores_tab_and_restarts_inactivity() {
+        let (mut tabs, all) = sleepy_tabs();
+        assert!(tabs.sleep_tab(all[0]));
+        assert!(!tabs.wake(all[1], 500), "awake tab does not wake");
+        assert!(!tabs.wake(TabId(999), 500));
+        assert!(tabs.wake(all[0], 500));
+        let tab = tabs.get(all[0]).unwrap();
+        assert!(!tab.asleep);
+        assert_eq!(tab.url, "https://one.example/");
+        // Woken at t=500: not due again until t=590 (timeout 90),
+        // while tab2 (inactive since t=20) is long due.
+        let due = tabs.sleep_candidates(589, 90);
+        assert!(!due.contains(&all[0]));
+        assert!(due.contains(&all[1]));
+        assert!(tabs.sleep_candidates(590, 90).contains(&all[0]));
+    }
+
+    #[test]
+    fn pinning_a_sleeping_tab_wakes_it() {
+        let (mut tabs, all) = sleepy_tabs();
+        assert!(tabs.sleep_tab(all[0]));
+        assert_eq!(tabs.toggle_pinned(all[0]), Some(true));
+        let tab = tabs.get(all[0]).unwrap();
+        assert!(tab.pinned && !tab.asleep);
+        assert_eq!(tabs.toggle_pinned(TabId(999)), None);
+    }
+
+    #[test]
+    fn closing_active_tab_onto_asleep_neighbour_keeps_it_asleep_until_wake() {
+        let (mut tabs, all) = sleepy_tabs();
+        assert!(tabs.sleep_tab(all[1]));
+        // Close active tab3: tab2 (asleep) becomes active. The
+        // model leaves it asleep; the shell wakes on activation.
+        tabs.close(2, "about:blank").unwrap();
+        assert_eq!(tabs.active().id, all[1]);
+        assert!(tabs.active().asleep);
+        assert!(tabs.wake(all[1], 100));
+        assert!(!tabs.active().asleep);
+        // Closing an asleep tab outright is ordinary.
+        assert!(tabs.sleep_tab(all[0]));
+        tabs.close_by_id(all[0], "about:blank").unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.asleep_count(), 0);
     }
 }

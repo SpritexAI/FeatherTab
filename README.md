@@ -69,9 +69,12 @@ set in Inter.
       under a native toolbar (X11). Result: CEF renders off-screen
       into an egui texture; see [SPIKE.md](SPIKE.md)
 - [x] Core shell — window, tab bar, address bar, navigation, one real tab
-- [ ] Multi-tab — open, close, switch; one CEF browser per tab (in progress)
-- [ ] `ft-core` — history, bookmarks, settings, persistence, tests
-- [ ] Tab sleep — suspend/resume, real RAM measurement, toolbar pill
+- [x] Multi-tab — open, close, switch; one CEF browser per tab
+- [x] `ft-core` — history, bookmarks, settings, persistence, tests
+- [x] Tab sleep — automatic after inactivity (30 min default,
+      configurable), Ctrl+Shift+S to sleep inactive tabs now,
+      pinned tabs exempt, wake on click, real process-tree RAM
+      pill in the toolbar
 - [ ] New Tab page and remaining screens
 - [ ] Packaging — .deb, AppImage, CI releases
 
@@ -96,9 +99,9 @@ feathertab/
 
 Early development. There is no release yet. The spike proved CEF
 off-screen rendering into an egui texture (see [SPIKE.md](SPIKE.md));
-the core shell — one real browsing session with tab bar, address bar
-and navigation — is built on that, and multi-tab (Ctrl+T/W/Tab, one
-CEF browser per tab) is the current step. Star the repo to follow
+on that sit the core shell, multi-tab (one CEF browser per tab),
+SQLite history/bookmarks/settings, and tab sleep with a live RAM
+pill. The New Tab page is next. Star the repo to follow
 along; issues and discussion are welcome, especially from people who
 also keep too many tabs open.
 

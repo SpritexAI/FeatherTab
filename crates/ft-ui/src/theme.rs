@@ -52,6 +52,14 @@ pub const BOOKMARKS_BAR_HEIGHT: f32 = 30.0;
 pub const SUGGESTION_ROW_HEIGHT: f32 = 40.0;
 pub const ICON_BUTTON_SIZE: f32 = 32.0;
 
+/// RAM pill surface: deep teal tint, as designed (01/08).
+pub const PILL_BG: Color32 = Color32::from_rgb(0x0a, 0x3d, 0x38);
+/// Sleeping-tab title: dimmer than an ordinary inactive tab.
+pub const TEXT_ASLEEP: Color32 = Color32::from_rgb(0x6b, 0x74, 0x86);
+
+pub const RAM_PILL_WIDTH: f32 = 172.0;
+pub const RAM_PILL_HEIGHT: f32 = 30.0;
+
 pub const RADIUS_TAB: u8 = 10;
 pub const RADIUS_ADDRESS: u8 = 17;
 pub const RADIUS_BUTTON: u8 = 8;
@@ -71,6 +79,10 @@ pub fn font_bookmark() -> FontId {
 
 pub fn font_suggestion() -> FontId {
     FontId::new(13.0, FontFamily::Proportional)
+}
+
+pub fn font_pill() -> FontId {
+    FontId::new(12.5, FontFamily::Proportional)
 }
 
 pub fn font_hint() -> FontId {

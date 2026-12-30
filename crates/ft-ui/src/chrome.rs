@@ -7,10 +7,15 @@
 //! shrink as more open (down to a floor; a scrolling overflow
 //! strip is a later step). Each tab has a close button, middle
 //! click closes too, and the `+` button opens a new tab.
+//! Sleeping tabs are dimmed with a moon mark (design 01);
+//! clicking one wakes it. The toolbar carries the RAM pill —
+//! real process-tree memory and the asleep count — and a pin
+//! toggle for the active tab (pinned tabs never sleep).
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use ft_core::{
-    resolve_address_input, AddressAction, Bookmark, Suggestion, SuggestionSource, Tab, TabId, Tabs,
+    format_memory, resolve_address_input, AddressAction, Bookmark, Suggestion, SuggestionSource,
+    Tab, TabId, Tabs,
 };
 
 use crate::theme;
@@ -29,6 +34,9 @@ pub enum ChromeAction {
     CloseTab(TabId),
     /// Star button: bookmark / unbookmark the current page.
     ToggleBookmark,
+    /// Pin button: pin / unpin the active tab. Pinned tabs
+    /// never sleep.
+    TogglePin,
 }
 
 /// Profile data the chrome draws but does not own: the shell
@@ -39,6 +47,13 @@ pub struct ChromeData<'a> {
     pub suggestions: &'a [Suggestion],
     /// Whether the active tab's page is bookmarked (star state).
     pub current_bookmarked: bool,
+    /// Process-tree RSS in bytes for the RAM pill, sampled by
+    /// the shell about once a second. `None` when `/proc` is
+    /// unavailable: the pill then shows the asleep count only,
+    /// never an invented number.
+    pub ram_bytes: Option<u64>,
+    /// How many tabs are asleep right now.
+    pub asleep_count: usize,
 }
 
 /// Chrome-local state: what is being typed, and the hint shown
@@ -314,6 +329,10 @@ impl Chrome {
                         actions.push(ChromeAction::Reload);
                     }
                     self.show_address_bar(ui, tab, data, actions);
+                    ram_pill(ui, data.ram_bytes, data.asleep_count);
+                    if pin_button(ui, tab.pinned) {
+                        actions.push(ChromeAction::TogglePin);
+                    }
                 });
                 if let Some(hint) = &self.hint {
                     ui.label(
@@ -347,7 +366,10 @@ impl Chrome {
         } else {
             theme::ADDRESS_BG
         };
-        let width = ui.available_width();
+        // Reserve room for the RAM pill and pin button that
+        // follow the address bar in the toolbar row.
+        let reserved = theme::RAM_PILL_WIDTH + theme::ICON_BUTTON_SIZE + 18.0;
+        let width = (ui.available_width() - reserved).max(120.0);
         let frame = egui::Frame::new()
             .fill(bg)
             .corner_radius(CornerRadius::same(theme::RADIUS_ADDRESS))
@@ -658,7 +680,9 @@ fn draw_tab(
     }
 
     let icon_center = Pos2::new(rect.min.x + 20.0, rect.center().y);
-    if tab.loading {
+    if tab.asleep {
+        draw_moon(&painter, icon_center);
+    } else if tab.loading {
         let spinner_rect = Rect::from_center_size(icon_center, Vec2::splat(16.0));
         ui.put(
             spinner_rect,
@@ -668,6 +692,15 @@ fn draw_tab(
         draw_favicon_placeholder(&painter, icon_center, tab, active);
     }
 
+    if tab.pinned && !tab.asleep {
+        // Pinned mark: a small teal pin head at the tab's
+        // top-left corner, readable without stealing title room.
+        painter.circle_filled(
+            Pos2::new(rect.min.x + 7.0, rect.min.y + 7.0),
+            3.0,
+            theme::TEAL,
+        );
+    }
     let title_pos = Pos2::new(rect.min.x + 36.0, rect.center().y);
     let title_rect = Rect::from_min_max(
         title_pos - Vec2::new(0.0, 9.0),
@@ -679,7 +712,9 @@ fn draw_tab(
             Align2::LEFT_CENTER,
             tab.display_title(),
             theme::font_tab(),
-            if active {
+            if tab.asleep {
+                theme::TEXT_ASLEEP
+            } else if active {
                 theme::TEXT
             } else {
                 theme::TEXT_MUTED
@@ -719,7 +754,102 @@ fn draw_tab(
             actions.push(ChromeAction::ActivateTab(tab.id));
         }
     }
-    response.on_hover_text(tab.display_title());
+    if tab.asleep {
+        response.on_hover_text(format!("{} — asleep, click to wake", tab.display_title()));
+    } else if tab.pinned {
+        response.on_hover_text(format!("{} — pinned, never sleeps", tab.display_title()));
+    } else {
+        response.on_hover_text(tab.display_title());
+    }
+}
+
+/// Crescent moon: the sleeping mark from the design. A muted
+/// disc with a tab-surface-coloured disc cut out of it.
+fn draw_moon(painter: &egui::Painter, center: Pos2) {
+    painter.circle_filled(center, 7.0, theme::TEXT_ASLEEP);
+    // Cut-out in the strip colour; on hover the crescent still
+    // reads clearly against the slightly lighter surface.
+    painter.circle_filled(center + Vec2::new(3.5, -2.5), 6.0, theme::TAB_STRIP_BG);
+}
+
+/// The RAM pill (design 01/08): real process-tree memory and
+/// how many tabs are asleep, always visible in the toolbar.
+fn ram_pill(ui: &mut egui::Ui, ram_bytes: Option<u64>, asleep_count: usize) {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(theme::RAM_PILL_WIDTH, theme::RAM_PILL_HEIGHT),
+        Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((theme::RAM_PILL_HEIGHT / 2.0) as u8),
+        theme::PILL_BG,
+    );
+    // Feather dot, then the numbers.
+    painter.circle_filled(
+        Pos2::new(rect.min.x + 16.0, rect.center().y),
+        3.5,
+        theme::TEAL,
+    );
+    let label = match ram_bytes {
+        Some(bytes) => format!("{} · {} asleep", format_memory(bytes), asleep_count),
+        None => format!("{asleep_count} asleep"),
+    };
+    painter.text(
+        Pos2::new(rect.min.x + 27.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font_pill(),
+        theme::TEAL,
+    );
+    response.on_hover_text(
+        "Memory used by FeatherTab and its page processes (RSS).          Sleeping tabs hold no renderer. Ctrl+Shift+S sleeps inactive tabs now.",
+    );
+}
+
+/// Pin toggle for the active tab: filled teal pin when pinned,
+/// muted outline otherwise. Pinned tabs never sleep.
+fn pin_button(ui: &mut egui::Ui, pinned: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON_SIZE), Sense::click());
+    let painter = ui.painter_at(rect);
+    if response.hovered() {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_BUTTON),
+            theme::HOVER_BG,
+        );
+    }
+    let color = if pinned {
+        theme::TEAL
+    } else if response.hovered() {
+        theme::TEXT
+    } else {
+        theme::TEXT_MUTED
+    };
+    let c = rect.center();
+    // Pushpin, front view: round head, collar bar, needle.
+    let head = c + Vec2::new(0.0, -5.0);
+    if pinned {
+        painter.circle_filled(head, 4.5, color);
+    } else {
+        painter.circle_stroke(head, 4.5, Stroke::new(1.5, color));
+    }
+    painter.line_segment(
+        [c + Vec2::new(-5.5, 1.5), c + Vec2::new(5.5, 1.5)],
+        Stroke::new(1.8, color),
+    );
+    painter.line_segment(
+        [c + Vec2::new(0.0, 1.5), c + Vec2::new(0.0, 8.5)],
+        Stroke::new(1.5, color),
+    );
+    let clicked = response.clicked();
+    response.on_hover_text(if pinned {
+        "Unpin tab (pinned tabs never sleep)"
+    } else {
+        "Pin tab — pinned tabs never sleep"
+    });
+    clicked
 }
 
 /// Rounded square in brand colors with the site's first letter,
