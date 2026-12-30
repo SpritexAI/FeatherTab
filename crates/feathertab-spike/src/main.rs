@@ -61,7 +61,7 @@ wrap_app! {
                     Some(&CefString::from("use-angle")),
                     Some(&CefString::from("swiftshader")),
                 );
-                if std::env::var("SPIKE_IGNORE_CERT_ERRORS").is_ok() {
+                if std::env::var("SPIKE_IGNORE_CERT_ERRORS").as_deref() == Ok("1") {
                     command_line.append_switch(Some(&CefString::from(
                         "ignore-certificate-errors",
                     )));
