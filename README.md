@@ -1,0 +1,105 @@
+<div align="center">
+
+<img src="assets/logo.png" width="128" alt="FeatherTab logo" />
+
+# FeatherTab
+
+<img src="https://readme-typing-svg.demolab.com?font=Inter&weight=600&size=22&duration=2600&pause=900&color=08B8A8&center=true&vCenter=true&width=560&lines=Tabs+as+light+as+feathers.;Many+tabs.+Low+RAM.;A+lightweight+Rust+browser." alt="Tabs as light as feathers" />
+
+<p>
+  <img src="https://img.shields.io/badge/status-in%20development-08B8A8?style=flat-square" alt="Status: in development" />
+  <img src="https://img.shields.io/badge/platform-Linux%20first-12151C?style=flat-square&logo=linux&logoColor=white" alt="Platform: Linux first" />
+  <img src="https://img.shields.io/badge/Rust-egui%20%2B%20CEF-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust, egui and CEF" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-0A4DEB?style=flat-square" alt="License: GPL-3.0" /></a>
+</p>
+
+**A browser that stays calm with a hundred tabs open.**
+
+</div>
+
+![FeatherTab New Tab screen](docs/design/screens/01-new-tab-dark.png)
+
+## Why FeatherTab
+
+I keep too many tabs open and my laptop pays for it. Chrome and Brave eat
+RAM. The lightweight browsers I tried are light, but they look and feel
+unfinished — I don't want to use them every day.
+
+FeatherTab is my answer: real Chromium compatibility, a native Rust
+shell, and a design I'd actually enjoy opening. The promise is simple —
+**many tabs, low RAM** — and the browser proves it while you use it:
+inactive tabs sleep automatically, and the toolbar always shows how much
+memory is in use and how many tabs are asleep.
+
+No tracking. No telemetry. No account required.
+
+## Highlights
+
+- 🪶 **Tab sleep** — inactive tabs sleep automatically (30 minutes by
+  default), with exceptions for audio and pinned tabs. Sleep any tab, or
+  all inactive tabs, from any menu.
+- 📊 **Visible RAM** — a live memory pill in the toolbar and a Tab sleep
+  card on the New Tab page showing what sleeping saved you.
+- 🎨 **Designed, not assembled** — dark and light themes, wallpaper,
+  focus mode, command palette, keyboard-first everything.
+- 🦀 **Native Rust shell** — egui UI, CEF (Chromium) engine, SQLite for
+  local data. No Electron, no HTML UI.
+- 🐧 **Linux first** — built and tested daily on Linux Mint, packaged as
+  .deb and AppImage. Windows and macOS later.
+
+## Design
+
+Every screen is designed before it's built, and the exports live in this
+repo under [`docs/design/`](docs/design/README.md):
+
+| New Tab (dark) | New Tab (light) |
+|---|---|
+| ![New Tab dark](docs/design/screens/01-new-tab-dark.png) | ![New Tab light](docs/design/screens/02-new-tab-light.png) |
+
+| Search | Settings |
+|---|---|
+| ![Search dropdown](docs/design/screens/03-search-keyboard-focus.png) | ![Settings](docs/design/screens/08-settings.png) |
+
+Brand: Teal `#08B8A8` · Blue `#0A4DEB` · Ice `#D1F5FF` · Ink `#12151C`,
+set in Inter.
+
+## Roadmap
+
+- [ ] **Feasibility spike** — egui window with a real CEF page embedded
+      under a native toolbar (X11)
+- [ ] Core shell — window, tab bar, address bar, navigation
+- [ ] `ft-core` — history, bookmarks, settings, persistence, tests
+- [ ] Tab sleep — suspend/resume, real RAM measurement, toolbar pill
+- [ ] New Tab page and remaining screens
+- [ ] Packaging — .deb, AppImage, CI releases
+
+The full plan, scope and reasoning are in
+[REQUIREMENT.md](REQUIREMENT.md).
+
+## Project structure
+
+```
+feathertab/
+├── crates/
+│   ├── feathertab/   # main binary
+│   ├── ft-core/      # tabs, tab sleep, history, bookmarks, settings
+│   ├── ft-engine/    # CEF wrapper — all unsafe code stays here
+│   └── ft-ui/        # egui chrome: tab bar, address bar, menus, theme
+├── assets/           # app icon, bundled fonts
+├── docs/design/      # design screen exports
+└── packaging/        # .deb and AppImage
+```
+
+## Status
+
+Early development. There is no release yet — the first milestone is the
+feasibility spike. Star the repo to follow along; issues and discussion
+are welcome, especially from people who also keep too many tabs open.
+
+## License
+
+[GPL-3.0](LICENSE) © Mohammad Sijan / SpritexAI
+
+<div align="center">
+<sub>Built with Rust, egui and CEF · Tabs as light as feathers 🪶</sub>
+</div>
