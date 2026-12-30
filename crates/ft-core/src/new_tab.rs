@@ -110,11 +110,30 @@ pub struct Shortcut {
     pub letter: char,
 }
 
+/// Short site name from a host for tile labels:
+/// `doc.rust-lang.org` -> `Rust-lang`, `tokio.rs` -> `Tokio`,
+/// `localhost` -> `Localhost`. Page titles are too long for a
+/// tile label; the Continue card shows those in full.
+fn site_name(host: &str) -> String {
+    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
+    let name = match labels.len() {
+        0 => "Site",
+        1 => labels[0],
+        // Second-level label: the site, not the subdomain/TLD.
+        _ => labels[labels.len() - 2],
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Site".to_owned(),
+    }
+}
+
 fn shortcut(title: &str, url: &str) -> Shortcut {
     let host = display_host(url);
     let title = title.trim();
     let title = if title.is_empty() {
-        host.clone()
+        site_name(&host)
     } else {
         title.to_owned()
     };
@@ -134,30 +153,41 @@ fn shortcut(title: &str, url: &str) -> Shortcut {
 }
 
 /// Pick the shortcut tiles: bookmarks first, in bar order (the
-/// user chose those), then the most-visited history pages
-/// (visit count, then recency). One tile per site — a second
-/// page on a host already shown is skipped, so the row reads
-/// as sites, not pages. At most `limit` tiles.
+/// user chose those, so two bookmarked subdomains both show),
+/// then the most-visited history pages (visit count, then
+/// recency), one tile per site — `doc.rust-lang.org` and
+/// `www.rust-lang.org` are one tile, and a history page on a
+/// bookmarked site is skipped. The row reads as sites, not
+/// pages. At most `limit` tiles.
 pub fn select_shortcuts(
     bookmarks: &[Bookmark],
     history: &[HistoryEntry],
     limit: usize,
 ) -> Vec<Shortcut> {
+    // Site key: last two host labels (`doc.rust-lang.org` and
+    // `www.rust-lang.org` share `rust-lang.org`).
+    fn site_key(host: &str) -> String {
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() >= 2 {
+            labels[labels.len() - 2..].join(".")
+        } else {
+            host.to_owned()
+        }
+    }
     let mut out: Vec<Shortcut> = Vec::new();
     let mut seen_hosts: Vec<String> = Vec::new();
-    let mut push = |title: &str, url: &str, out: &mut Vec<Shortcut>| {
-        if out.len() >= limit {
-            return;
-        }
-        let host = display_host(url);
-        if host.is_empty() || seen_hosts.contains(&host) {
-            return;
-        }
-        seen_hosts.push(host);
-        out.push(shortcut(title, url));
-    };
+    let mut seen_sites: Vec<String> = Vec::new();
     for bookmark in bookmarks {
-        push(&bookmark.title, &bookmark.url, &mut out);
+        if out.len() >= limit {
+            break;
+        }
+        let host = display_host(&bookmark.url);
+        if host.is_empty() || seen_hosts.contains(&host) {
+            continue;
+        }
+        seen_sites.push(site_key(&host));
+        seen_hosts.push(host);
+        out.push(shortcut(&bookmark.title, &bookmark.url));
     }
     let mut ranked: Vec<&HistoryEntry> = history.iter().collect();
     ranked.sort_by(|a, b| {
@@ -166,7 +196,18 @@ pub fn select_shortcuts(
             .then(b.visited_at.cmp(&a.visited_at))
     });
     for entry in ranked {
-        push(&entry.title, &entry.url, &mut out);
+        if out.len() >= limit {
+            break;
+        }
+        let host = display_host(&entry.url);
+        if host.is_empty() || seen_sites.contains(&site_key(&host)) {
+            continue;
+        }
+        seen_sites.push(site_key(&host));
+        seen_hosts.push(host);
+        // History tiles are labelled by site, not page title:
+        // "Rust-lang", not "Asynchronous Programming in Rust".
+        out.push(shortcut("", &entry.url));
     }
     out
 }
@@ -286,13 +327,11 @@ mod tests {
         ];
         let picked = select_shortcuts(&bookmarks, &history, 8);
         let titles: Vec<&str> = picked.iter().map(|s| s.title.as_str()).collect();
-        // Bookmarks first (untitled falls back to host), then
-        // history by visits; the github.com history page is
-        // skipped — that site already has a tile.
-        assert_eq!(
-            titles,
-            vec!["GitHub", "youtube.com", "Docs", "Rust", "Example"]
-        );
+        // Bookmarks first (untitled falls back to the site
+        // name), then history by visits labelled by site; the
+        // github.com history page is skipped — that site
+        // already has a tile.
+        assert_eq!(titles, vec!["GitHub", "Youtube", "Rust-lang", "Example"]);
         assert_eq!(picked[0].letter, 'G');
         assert_eq!(picked[1].letter, 'Y');
         assert_eq!(picked[1].url, "https://www.youtube.com/");

@@ -1071,6 +1071,9 @@ impl eframe::App for Shell {
         // CEF callbacks arrive on CEF threads; poll every frame.
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
+        if self.frames == 0 {
+            self.sync_window_title(&ctx);
+        }
         let suggestions = self.current_suggestions();
         let data = ChromeData {
             palette: self.palette,

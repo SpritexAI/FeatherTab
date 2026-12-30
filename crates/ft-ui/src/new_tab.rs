@@ -636,7 +636,11 @@ impl NewTab {
         painter.text(
             Pos2::new(rect.min.x + 20.0, rect.min.y + 112.0),
             Align2::LEFT_CENTER,
-            format!("{asleep_label} · {} tabs open", data.tab_count),
+            format!(
+                "{asleep_label} · {} {} open",
+                data.tab_count,
+                if data.tab_count == 1 { "tab" } else { "tabs" }
+            ),
             theme::font_suggestion(),
             palette.text,
         );
@@ -829,8 +833,8 @@ fn draw_background(painter: &egui::Painter, rect: Rect, palette: Palette) {
     if palette.dark {
         // A few quiet stars in the upper sky.
         for i in 0..70 {
-            let fx = fract((i as f32 * 0.618_034) * 7.13);
-            let fy = fract((i as f32 * 0.754_878) * 3.71);
+            let fx = fract((i as f32 * 127.1).sin() * 43_758.547);
+            let fy = fract((i as f32 * 311.7).sin() * 12_545.123);
             let pos = Pos2::new(
                 rect.min.x + fx * rect.width(),
                 rect.min.y + fy * rect.height() * 0.45,
@@ -838,9 +842,9 @@ fn draw_background(painter: &egui::Painter, rect: Rect, palette: Palette) {
             painter.circle_filled(pos, 1.1, Color32::WHITE.gamma_multiply(0.35));
         }
     }
-    draw_ridge(painter, rect, 0.42, 46.0, 1.7, palette.ridge_far);
-    draw_ridge(painter, rect, 0.58, 58.0, 4.2, palette.ridge_mid);
-    draw_ridge(painter, rect, 0.76, 64.0, 8.9, palette.ridge_near);
+    draw_ridge(painter, rect, 0.50, 38.0, 1.7, palette.ridge_far);
+    draw_ridge(painter, rect, 0.65, 50.0, 4.2, palette.ridge_mid);
+    draw_ridge(painter, rect, 0.82, 56.0, 8.9, palette.ridge_near);
 }
 
 fn fract(x: f32) -> f32 {
