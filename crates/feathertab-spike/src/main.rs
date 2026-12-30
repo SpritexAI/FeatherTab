@@ -1,18 +1,22 @@
-//! FeatherTab feasibility spike (step 1 in REQUIREMENT.md).
+//! FeatherTab feasibility spike, round 2 (step 1 in REQUIREMENT.md).
 //!
-//! Question: can an egui window host a real CEF page as a native X11
-//! child window below an egui toolbar?
+//! Round 1 asked: can an egui window host a real CEF page as a
+//! native X11 child window below an egui toolbar? Answer: no. CEF
+//! initialized, the page loaded and callbacks reached the toolbar,
+//! but the CEF child window died immediately and never painted —
+//! both under Xvfb and on real Linux Mint / X11 / Intel HD 520.
 //!
-//! Approach: eframe/winit owns the top-level X11 window and the main
-//! loop. CEF runs with `multi_threaded_message_loop` on its own UI
-//! thread and creates an Alloy-style browser parented to the winit
-//! window's XID, positioned under the toolbar. Resizes are applied
-//! with XMoveResizeWindow on the CEF child window.
+//! Round 2 asks: can CEF render off-screen (windowless) and hand
+//! us pixels that egui draws as a texture below the toolbar?
+//! RenderHandler::on_paint delivers a BGRA buffer; the egui thread
+//! uploads it as a texture. Mouse, wheel and basic keyboard input
+//! are forwarded to the browser host; resizes call was_resized().
 //!
-//! Spike-only shortcuts (do not ship): sandbox disabled, no popup /
-//! focus / fullscreen handling, single hardcoded start URL.
+//! Spike-only shortcuts (do not ship): sandbox disabled, popups
+//! blocked, single hardcoded start URL, full-frame texture upload
+//! on every paint (dirty rects ignored), no IME, no drag/drop, no
+//! context menu, no cursor shape handling.
 
-use std::ffi::{c_int, c_ulong, c_void, CString};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use cef::*;
@@ -21,13 +25,27 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 const TOOLBAR_HEIGHT: f32 = 52.0;
 const START_URL: &str = "https://example.com/";
 
-/// The browser must be kept alive for the lifetime of the window;
-/// dropping the last reference lets CEF tear the child window down.
+/// The browser must be kept alive for the lifetime of the window.
 static BROWSER: OnceLock<Mutex<Option<Browser>>> = OnceLock::new();
+
+/// State shared between CEF callbacks and the egui thread.
+#[derive(Default)]
+struct Shared {
+    /// Current view size in physical pixels, read by view_rect.
+    size: (i32, i32),
+    /// Latest painted frame: (width, height, BGRA bytes).
+    frame: Option<(usize, usize, Vec<u8>)>,
+    paint_count: u64,
+    /// Pixels that are not pure white in the latest frame; lets the
+    /// test harness tell "painted page" from "blank buffer".
+    non_white_pixels: usize,
+}
+
+type SharedState = Arc<Mutex<Shared>>;
 
 /// Events sent from CEF threads to the egui thread.
 enum SpikeEvent {
-    BrowserCreated { child_xid: u64 },
+    BrowserCreated,
     TitleChanged(String),
     AddressChanged(String),
     LoadEnded { status: i32 },
@@ -45,18 +63,16 @@ wrap_app! {
             _process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
-            // Native child embedding on Linux is X11-only; force
-            // Chromium onto X11 (XWayland on Wayland sessions).
             if let Some(command_line) = command_line {
+                // Windowless rendering still needs a platform; X11
+                // matches the Linux-first target (XWayland later).
                 command_line.append_switch_with_value(
                     Some(&CefString::from("ozone-platform")),
                     Some(&CefString::from("x11")),
                 );
-                // Test environments behind a TLS-intercepting proxy
-                // can opt in; never set this for real browsing.
-                for switch in ["disable-dev-shm-usage"] {
-                    command_line.append_switch(Some(&CefString::from(switch)));
-                }
+                command_line.append_switch(Some(&CefString::from(
+                    "disable-dev-shm-usage",
+                )));
                 command_line.append_switch_with_value(
                     Some(&CefString::from("use-angle")),
                     Some(&CefString::from("swiftshader")),
@@ -74,6 +90,7 @@ wrap_app! {
 wrap_client! {
     struct SpikeClient {
         tx: EventTx,
+        shared: SharedState,
     }
 
     impl Client {
@@ -87,6 +104,61 @@ wrap_client! {
 
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(SpikeLoadHandler::new(self.tx.clone()))
+        }
+
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(SpikeRenderHandler::new(self.shared.clone()))
+        }
+    }
+}
+
+wrap_render_handler! {
+    struct SpikeRenderHandler {
+        shared: SharedState,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                let shared = self.shared.lock().unwrap();
+                rect.x = 0;
+                rect.y = 0;
+                rect.width = shared.size.0.max(1);
+                rect.height = shared.size.1.max(1);
+            }
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: i32,
+            height: i32,
+        ) {
+            // Only the main view; popups are blocked in this spike.
+            if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+                return;
+            }
+            let len = (width as usize) * (height as usize) * 4;
+            // SAFETY: CEF guarantees `buffer` holds width*height*4
+            // BGRA bytes for the duration of this callback.
+            let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let non_white = bytes
+                .chunks_exact(4)
+                .filter(|px| px[0] != 0xff || px[1] != 0xff || px[2] != 0xff)
+                .count();
+            let mut shared = self.shared.lock().unwrap();
+            shared.frame = Some((width as usize, height as usize, bytes.to_vec()));
+            shared.paint_count += 1;
+            shared.non_white_pixels = non_white;
+            if shared.paint_count <= 3 || shared.paint_count % 60 == 0 {
+                eprintln!(
+                    "[spike] on_paint #{} {}x{} non_white={}",
+                    shared.paint_count, width, height, non_white
+                );
+            }
         }
     }
 }
@@ -124,17 +196,13 @@ wrap_life_span_handler! {
             if let Some(browser) = browser.as_ref() {
                 let slot = BROWSER.get_or_init(|| Mutex::new(None));
                 *slot.lock().unwrap() = Some((*browser).clone());
-            }
-            let child_xid = browser
-                .and_then(|b| b.host())
-                .map(|host| {
+                if let Some(host) = browser.host() {
                     host.was_hidden(0);
                     host.set_focus(1);
-                    host.window_handle()
-                })
-                .unwrap_or(0);
-            eprintln!("[spike] browser created, child XID = {child_xid:#x}");
-            let _ = self.tx.send(SpikeEvent::BrowserCreated { child_xid });
+                }
+            }
+            eprintln!("[spike] browser created (windowless)");
+            let _ = self.tx.send(SpikeEvent::BrowserCreated);
         }
 
         fn on_before_popup(
@@ -153,7 +221,7 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
-            // Spike: block popups instead of creating detached windows.
+            // Spike: block popups instead of creating new browsers.
             let url = target_url.map(CefString::to_string).unwrap_or_default();
             eprintln!("[spike] popup blocked: {url}");
             1
@@ -199,100 +267,36 @@ wrap_load_handler! {
     }
 }
 
-// Minimal Xlib FFI for moving/resizing the CEF child window. The
-// real ft-engine crate will decide on a proper X11 binding; the
-// spike only needs these three calls.
-#[link(name = "X11")]
-extern "C" {
-    fn XOpenDisplay(name: *const i8) -> *mut c_void;
-    fn XMoveResizeWindow(
-        display: *mut c_void,
-        window: c_ulong,
-        x: c_int,
-        y: c_int,
-        width: u32,
-        height: u32,
-    ) -> c_int;
-    fn XFlush(display: *mut c_void) -> c_int;
-    fn XCreateSimpleWindow(
-        display: *mut c_void,
-        parent: c_ulong,
-        x: c_int,
-        y: c_int,
-        width: u32,
-        height: u32,
-        border_width: u32,
-        border: c_ulong,
-        background: c_ulong,
-    ) -> c_ulong;
-    fn XMapWindow(display: *mut c_void, window: c_ulong) -> c_int;
-    fn XSync(display: *mut c_void, discard: c_int) -> c_int;
-}
-
-struct X11Connection(*mut c_void);
-
-// The display connection is only used from the egui thread.
-unsafe impl Send for X11Connection {}
-
-impl X11Connection {
-    fn open() -> Option<Self> {
-        let display = unsafe { XOpenDisplay(std::ptr::null()) };
-        if display.is_null() {
-            None
-        } else {
-            Some(Self(display))
-        }
-    }
-
-    /// Create a plain mapped child window to host the CEF browser.
-    /// CEF's own child window did not survive being parented
-    /// directly to the winit/GL window in this environment, so the
-    /// browser gets a neutral X11 container instead.
-    fn create_container(&self, parent: u64, bounds: &Rect) -> u64 {
-        unsafe {
-            let window = XCreateSimpleWindow(
-                self.0,
-                parent as c_ulong,
-                bounds.x,
-                bounds.y,
-                bounds.width.max(1) as u32,
-                bounds.height.max(1) as u32,
-                0,
-                0,
-                0x00ff_ffff,
-            );
-            XMapWindow(self.0, window);
-            XSync(self.0, 0);
-            window as u64
-        }
-    }
-
-    fn move_resize(&self, window: u64, x: i32, y: i32, width: u32, height: u32) {
-        unsafe {
-            XMoveResizeWindow(self.0, window as c_ulong, x, y, width, height);
-            XFlush(self.0);
-        }
-    }
+fn browser_host() -> Option<BrowserHost> {
+    let slot = BROWSER.get()?;
+    let guard = slot.lock().unwrap();
+    guard.as_ref().and_then(|browser| browser.host())
 }
 
 struct SpikeUi {
     tx: EventTx,
     rx: mpsc::Receiver<SpikeEvent>,
+    shared: SharedState,
     parent_xid: Option<u64>,
-    child_xid: Option<u64>,
-    container_xid: Option<u64>,
     browser_started: bool,
-    last_bounds: Option<(i32, i32, u32, u32)>,
-    x11: Option<X11Connection>,
+    last_size: Option<(i32, i32)>,
+    texture: Option<egui::TextureHandle>,
+    uploaded_paints: u64,
     title: String,
     address: String,
     status: String,
+    loaded: bool,
     marker_written: bool,
     frames: u32,
 }
 
 impl SpikeUi {
-    fn new(cc: &eframe::CreationContext<'_>, tx: EventTx, rx: mpsc::Receiver<SpikeEvent>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        tx: EventTx,
+        rx: mpsc::Receiver<SpikeEvent>,
+        shared: SharedState,
+    ) -> Self {
         let parent_xid = cc.winit_window().and_then(|window| {
             let handle = window.window_handle().ok()?;
             match handle.as_raw() {
@@ -305,54 +309,36 @@ impl SpikeUi {
         Self {
             tx,
             rx,
+            shared,
             parent_xid,
-            child_xid: None,
-            container_xid: None,
             browser_started: false,
-            last_bounds: None,
-            x11: X11Connection::open(),
+            last_size: None,
+            texture: None,
+            uploaded_paints: 0,
             title: String::new(),
             address: START_URL.to_owned(),
             status: "starting CEF…".to_owned(),
+            loaded: false,
             marker_written: false,
             frames: 0,
         }
     }
 
-    fn start_browser(&mut self, bounds: Rect) {
-        let Some(parent_xid) = self.parent_xid else {
-            self.status = "no X11 parent window handle".to_owned();
-            return;
-        };
+    fn start_browser(&mut self, size: (i32, i32)) {
         self.browser_started = true;
-        eprintln!("[spike] creating browser, bounds = {bounds:?}");
-        let parent_xid = match &self.x11 {
-            Some(x11) => {
-                let container = x11.create_container(parent_xid, &bounds);
-                eprintln!("[spike] container XID = {container:#x}");
-                self.container_xid = Some(container);
-                container
-            }
-            None => parent_xid,
-        };
-        let window_info = WindowInfo {
-            runtime_style: RuntimeStyle::ALLOY,
-            ..Default::default()
-        }
-        .set_as_child(
-            parent_xid as _,
-            &Rect {
-                x: 0,
-                y: 0,
-                width: bounds.width,
-                height: bounds.height,
-            },
-        );
-        let mut client = SpikeClient::new(self.tx.clone());
+        self.shared.lock().unwrap().size = size;
+        eprintln!("[spike] creating windowless browser, size = {size:?}");
+        let window_info =
+            WindowInfo::default().set_as_windowless(self.parent_xid.unwrap_or(0) as _);
+        let mut client = SpikeClient::new(self.tx.clone(), self.shared.clone());
         let url = CefString::from(START_URL);
-        let settings = BrowserSettings::default();
-        // Synchronous creation on the CEF UI thread (the egui
-        // thread, under the external message pump).
+        let settings = BrowserSettings {
+            windowless_frame_rate: 30,
+            // Opaque white background so on_paint buffers are not
+            // transparent where the page does not paint.
+            background_color: 0xffff_ffff,
+            ..Default::default()
+        };
         let browser = browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
@@ -369,35 +355,182 @@ impl SpikeUi {
             let slot = BROWSER.get_or_init(|| Mutex::new(None));
             *slot.lock().unwrap() = Some(browser);
         }
-        self.status = format!("creating browser (bounds {bounds:?})…");
+        self.status = "creating windowless browser…".to_owned();
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                SpikeEvent::BrowserCreated { child_xid } => {
-                    self.child_xid = Some(child_xid);
+                SpikeEvent::BrowserCreated => {
                     self.status = "browser created, loading…".to_owned();
-                    // Force a resize pass so the child matches the
-                    // current layout even if it was created late.
-                    self.last_bounds = None;
                 }
                 SpikeEvent::TitleChanged(title) => self.title = title,
                 SpikeEvent::AddressChanged(url) => self.address = url,
                 SpikeEvent::LoadEnded { status } => {
                     self.status = format!("loaded (HTTP {status})");
-                    if !self.marker_written {
-                        self.marker_written = true;
-                        if let Ok(path) = std::env::var("SPIKE_MARKER") {
-                            let _ = std::fs::write(path, "loaded\n");
-                        }
-                    }
+                    self.loaded = true;
                 }
                 SpikeEvent::LoadError { code, url } => {
                     self.status = format!("load error {code}: {url}");
                 }
             }
             ctx.request_repaint();
+        }
+    }
+
+    /// Upload the newest painted frame as an egui texture.
+    fn upload_frame(&mut self, ctx: &egui::Context) {
+        let (width, height, bgra, paints, non_white) = {
+            let shared = self.shared.lock().unwrap();
+            if shared.paint_count == self.uploaded_paints {
+                return;
+            }
+            match &shared.frame {
+                Some((w, h, bytes)) => (
+                    *w,
+                    *h,
+                    bytes.clone(),
+                    shared.paint_count,
+                    shared.non_white_pixels,
+                ),
+                None => return,
+            }
+        };
+        // CEF gives BGRA; egui wants RGBA.
+        let mut rgba = bgra;
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 0xff;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+        match &mut self.texture {
+            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.texture =
+                    Some(ctx.load_texture("cef-page", image, egui::TextureOptions::LINEAR));
+            }
+        }
+        self.uploaded_paints = paints;
+        if self.loaded && non_white > 0 && !self.marker_written {
+            self.marker_written = true;
+            if let Ok(path) = std::env::var("SPIKE_MARKER") {
+                let _ = std::fs::write(
+                    path,
+                    format!("painted paints={paints} non_white={non_white}\n"),
+                );
+            }
+        }
+    }
+
+    fn forward_input(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let Some(host) = browser_host() else { return };
+        let ppp = ui.ctx().pixels_per_point();
+        let to_view = |pos: egui::Pos2| MouseEvent {
+            x: ((pos.x - rect.min.x) * ppp) as i32,
+            y: ((pos.y - rect.min.y) * ppp) as i32,
+            modifiers: 0,
+        };
+        let response = ui.interact(
+            rect,
+            egui::Id::unique("cef-page-input"),
+            egui::Sense::click_and_drag(),
+        );
+        if let Some(pos) = response.hover_pos() {
+            host.send_mouse_move_event(Some(&to_view(pos)), 0);
+        }
+        for (button, cef_button) in [
+            (egui::PointerButton::Primary, MouseButtonType::LEFT),
+            (egui::PointerButton::Secondary, MouseButtonType::RIGHT),
+            (egui::PointerButton::Middle, MouseButtonType::MIDDLE),
+        ] {
+            if response.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.button_pressed(button))
+            {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    host.set_focus(1);
+                    host.send_mouse_click_event(Some(&to_view(pos)), cef_button, 0, 1);
+                }
+            }
+            if ui.input(|i| i.pointer.button_released(button)) {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    if rect.contains(pos) {
+                        host.send_mouse_click_event(Some(&to_view(pos)), cef_button, 1, 1);
+                    }
+                }
+            }
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            if scroll != egui::Vec2::ZERO {
+                if let Some(pos) = response.hover_pos() {
+                    host.send_mouse_wheel_event(
+                        Some(&to_view(pos)),
+                        (scroll.x * ppp) as i32,
+                        (scroll.y * ppp) as i32,
+                    );
+                }
+            }
+            // Keyboard: text input as CHAR events, a few control
+            // keys as RAWKEYDOWN/KEYUP. Full key mapping is real
+            // shell work, not spike work.
+            let events = ui.input(|i| i.events.clone());
+            for event in events {
+                match event {
+                    egui::Event::Text(text) => {
+                        for ch in text.chars() {
+                            let mut key = KeyEvent {
+                                size: std::mem::size_of::<KeyEvent>(),
+                                type_: KeyEventType::CHAR,
+                                modifiers: 0,
+                                windows_key_code: ch as i32,
+                                native_key_code: 0,
+                                is_system_key: 0,
+                                character: ch as u16,
+                                unmodified_character: ch as u16,
+                                focus_on_editable_field: 0,
+                            };
+                            host.send_key_event(Some(&key));
+                            key.type_ = KeyEventType::KEYUP;
+                            host.send_key_event(Some(&key));
+                        }
+                    }
+                    egui::Event::Key { key, pressed, .. } => {
+                        let code = match key {
+                            egui::Key::Backspace => 0x08,
+                            egui::Key::Tab => 0x09,
+                            egui::Key::Enter => 0x0d,
+                            egui::Key::Escape => 0x1b,
+                            egui::Key::Delete => 0x2e,
+                            egui::Key::ArrowLeft => 0x25,
+                            egui::Key::ArrowUp => 0x26,
+                            egui::Key::ArrowRight => 0x27,
+                            egui::Key::ArrowDown => 0x28,
+                            egui::Key::Home => 0x24,
+                            egui::Key::End => 0x23,
+                            egui::Key::PageUp => 0x21,
+                            egui::Key::PageDown => 0x22,
+                            _ => continue,
+                        };
+                        let key_event = KeyEvent {
+                            size: std::mem::size_of::<KeyEvent>(),
+                            type_: if pressed {
+                                KeyEventType::RAWKEYDOWN
+                            } else {
+                                KeyEventType::KEYUP
+                            },
+                            modifiers: 0,
+                            windows_key_code: code,
+                            native_key_code: 0,
+                            is_system_key: 0,
+                            character: 0,
+                            unmodified_character: 0,
+                            focus_on_editable_field: 0,
+                        };
+                        host.send_key_event(Some(&key_event));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -407,7 +540,8 @@ impl eframe::App for SpikeUi {
         let ctx = ui.ctx().clone();
         do_message_loop_work();
         self.drain_events(&ctx);
-        // CEF callbacks arrive on CEF's thread; poll the channel.
+        self.upload_frame(&ctx);
+        // CEF callbacks arrive on CEF's thread; poll every frame.
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
         egui::Panel::top("toolbar")
@@ -426,36 +560,45 @@ impl eframe::App for SpikeUi {
                 ui.label(egui::RichText::new(&self.status).small().weak());
             });
 
-        // Remaining space is where the CEF child window lives. egui
-        // paints the background; the native child covers it.
         let rect = ui.available_rect_before_wrap();
         let ppp = ctx.pixels_per_point();
-        let bounds = (
-            (rect.min.x * ppp) as i32,
-            (rect.min.y * ppp) as i32,
-            (rect.width() * ppp).max(1.0) as u32,
-            (rect.height() * ppp).max(1.0) as u32,
+        let size = (
+            (rect.width() * ppp).max(1.0) as i32,
+            (rect.height() * ppp).max(1.0) as i32,
         );
 
         self.frames += 1;
         if !self.browser_started && self.frames > 30 {
-            self.start_browser(Rect {
-                x: bounds.0,
-                y: bounds.1,
-                width: bounds.2 as i32,
-                height: bounds.3 as i32,
-            });
-        } else if let Some(x11) = &self.x11 {
-            if self.last_bounds != Some(bounds) {
-                if let Some(container) = self.container_xid {
-                    x11.move_resize(container, bounds.0, bounds.1, bounds.2, bounds.3);
-                }
-                if let Some(child) = self.child_xid {
-                    x11.move_resize(child, 0, 0, bounds.2, bounds.3);
-                }
-                self.last_bounds = Some(bounds);
+            self.start_browser(size);
+            self.last_size = Some(size);
+        } else if self.browser_started && self.last_size != Some(size) {
+            self.shared.lock().unwrap().size = size;
+            if let Some(host) = browser_host() {
+                host.was_resized();
             }
+            self.last_size = Some(size);
         }
+
+        // Page area: draw the latest CEF frame as a texture.
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
+        if let Some(texture) = &self.texture {
+            painter.image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "waiting for first CEF paint…",
+                egui::FontId::proportional(16.0),
+                egui::Color32::DARK_GRAY,
+            );
+        }
+        self.forward_input(ui, rect);
     }
 }
 
@@ -470,10 +613,10 @@ fn cef_settings() -> Settings {
         // Spike only: the sandbox needs a setuid helper or user
         // namespaces; packaging decides this later.
         no_sandbox: 1,
+        // Required for windowless browsers.
+        windowless_rendering_enabled: 1,
         // External pump: CEF work runs on the egui thread via
-        // do_message_loop_work() each frame. (Multi-threaded loop
-        // created the browser but its child window was destroyed
-        // immediately in this environment; see SPIKE.md.)
+        // do_message_loop_work() each frame.
         external_message_pump: 1,
         root_cache_path: CefString::from(root_cache.as_str()),
         ..Default::default()
@@ -509,10 +652,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if initialized != 1 {
         return Err("cef::initialize failed".into());
     }
-    eprintln!("[spike] CEF initialized");
+    eprintln!("[spike] CEF initialized (windowless)");
 
     let (tx, rx) = mpsc::channel::<SpikeEvent>();
     let tx_for_ui = tx.clone();
+    let shared: SharedState = Arc::new(Mutex::new(Shared::default()));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -528,7 +672,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = eframe::run_native(
         "FeatherTab spike",
         options,
-        Box::new(move |cc| Ok(Box::new(SpikeUi::new(cc, tx_for_ui, rx)))),
+        Box::new(move |cc| Ok(Box::new(SpikeUi::new(cc, tx_for_ui, rx, shared)))),
     );
 
     // Spike-grade shutdown: browsers may still be closing. The real
@@ -536,8 +680,3 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shutdown();
     result.map_err(|e| e.into())
 }
-
-// Keep CString referenced so the FFI block above documents the
-// display-name convention; XOpenDisplay(NULL) uses $DISPLAY.
-#[allow(dead_code)]
-fn _unused(_: CString, _: Arc<Mutex<()>>) {}

@@ -1,65 +1,77 @@
-# Spike: egui toolbar + embedded CEF page (X11)
+# Spike: egui toolbar + CEF page (X11)
 
 Step 1 from `REQUIREMENT.md`: prove an egui window can host a real
-CEF page as a native X11 child window below an egui toolbar.
+CEF page below an egui toolbar. Two rounds:
 
-## Verdict: partially proven — page loads, child window does not stay visible in the test environment
+## Round 1 — native X11 child window: dead end
 
-What works:
+CEF initialized inside the eframe/winit process, the page loaded
+(example.com HTTP 200), and title/address callbacks reached the
+egui toolbar. But the CEF child window was destroyed almost
+immediately after creation and never painted; the page area stayed
+white. Chromium logged `XGetWindowAttributes failed` from its X11
+software bitmap presenter once, then kept running windowless.
 
-- CEF initializes inside an eframe/winit process, subprocess
-  re-exec handled before any UI state exists.
-- A browser is created parented to the winit window's XID
-  (`WindowInfo::set_as_child`, Alloy runtime style), and
-  `on_after_created` reports a child XID.
-- The page really loads: `https://example.com/` finished with
-  HTTP 200, and title/address callbacks reached the egui toolbar
-  (the toolbar shows "Example Domain").
-- The egui toolbar renders above a correctly positioned container
-  window (1100x698 at y=52, verified with `xwininfo -tree`).
+This was confirmed in both environments that matter:
 
-What does not work yet:
+- Xvfb in the build container (no GPU, software presenter), and
+- real hardware: Linux Mint, X11/XFCE, Intel HD Graphics 520 —
+  same white page area, toolbar showing "Example Domain".
 
-- The CEF child window is destroyed almost immediately after
-  creation. It never appears in the X window tree and nothing
-  paints in the page area. Chromium logs
-  `XGetWindowAttributes failed for window <child XID>` from
-  `x11_software_bitmap_presenter.cc` once, then the browser keeps
-  running windowless (loads and callbacks continue).
+Variations tried in round 1, all with the same result:
+multi-threaded message loop and external pump, async and sync
+browser creation, Alloy and Chrome runtime styles, parenting to
+the winit/GL window and to a plain X11 container window, delayed
+creation, keeping the `Browser` reference alive, `was_hidden(0)`,
+`set_focus(1)`, with and without a window manager, `--disable-gpu`,
+SwiftShader.
 
-Things already tried, same result every time:
+Round 1 merged as PR #1 with these findings.
 
-- `multi_threaded_message_loop` and `external_message_pump` +
-  `do_message_loop_work()` per frame (current code uses the pump).
-- Async `browser_host_create_browser` and sync
-  `browser_host_create_browser_sync`.
-- Alloy and Chrome runtime styles.
-- Parenting directly to the winit/GL window, and parenting to a
-  plain mapped X11 container window created by the spike
-  (current code).
-- Delaying browser creation until the parent window is mapped.
-- Keeping the `Browser` reference alive, `was_hidden(0)`,
-  `set_focus(1)`, disabling the resize path.
-- With and without a window manager (Openbox under Xvfb).
-- `--disable-gpu`, `--use-angle=swiftshader`.
+## Round 2 — off-screen rendering into an egui texture: works
 
-Environment caveat: this was tested under Xvfb (no GPU, software
-presenter) in a container missing some X11 libraries. The failure
-may be specific to that environment. The next test that matters
-is the same binary on real hardware (Linux Mint, X11, Intel
-HD 520). If the child window also dies there, the fallback paths
-are CEF off-screen rendering into an egui texture (proven by
-existing egui+CEF integrations, at a CPU/copy cost) or the CEF
-Views framework with overlay views (CEF owns the top-level
-window, which fights the egui-toolbar design).
+CEF runs windowless (`windowless_rendering_enabled`,
+`WindowInfo::set_as_windowless`). `RenderHandler::on_paint`
+delivers a BGRA pixel buffer; the egui thread converts it to RGBA
+and uploads it as an egui texture drawn below the toolbar.
+`view_rect` reports the current page-area size; resizes update the
+shared size and call `was_resized()`. Mouse move/click, wheel
+scroll and basic keyboard input are forwarded to the browser host
+(`send_mouse_*_event`, `send_key_event`).
 
-Not verified: resize behaviour of the page, input/focus,
-navigation, popups (blocked in the spike), fullscreen, clean
-shutdown ordering, sandbox (disabled in the spike only).
+Verified under Xvfb (2026-12-30):
+
+- example.com loads (HTTP 200) and the actual page content paints
+  below the toolbar — screenshot shows the full Example Domain
+  page with its scrollbar, toolbar showing address + title.
+- Resize: window resized 1100x750 → 800x600 via xdotool; CEF
+  repainted at 800x548 and the page reflowed correctly.
+- Wheel scroll: synthetic wheel events scrolled the page
+  (content moved, "Learn more" link came into view).
+- Mouse click is forwarded (focus + click events); a link click
+  navigation test was not done.
+
+Not verified: keyboard input into a real text field (code exists,
+no field on the test page), link-click navigation, popups
+(blocked in the spike), context menus, cursor shapes, drag/drop,
+IME (Bangla typing), HiDPI scaling, fullscreen, clean shutdown
+ordering, sandbox (disabled in the spike only), performance under
+heavy pages or video.
+
+### Cost to keep in mind
+
+Every paint copies the full frame twice: CEF buffer → owned Vec,
+then BGRA→RGBA conversion + full texture upload. At 1100x698 that
+is ~3 MB per frame, capped at 30 fps by `windowless_frame_rate`.
+Dirty rects are ignored in the spike. The real shell should
+upload only dirty regions (or use accelerated paint) and measure
+CPU/RAM against the low-RAM promise; tab sleep remains the main
+saving, since sleeping tabs do not paint at all.
 
 ## Versions
 
-- rustc/cargo 1.101.0 (stable, 2026-12-22)
+- rustc/cargo 1.101.0 (stable, 2026-12-22); note a dependency
+  requires rustc >= 1.97, so older toolchains will not build
 - `cef` / `cef-dll-sys` 158.1.1+158.0.7 (CEF 158.0.7,
   Chromium 158.0.8127.108), pinned exactly
 - `egui` / `eframe` 0.38.1 (glow renderer, X11 only)
@@ -76,15 +88,18 @@ LD_LIBRARY_PATH="$PWD/target/debug:$LD_LIBRARY_PATH" \
 The CEF runtime files (`libcef.so`, `.pak` files, `locales/`)
 are copied next to the binary by the build; `LD_LIBRARY_PATH`
 makes the loader find `libcef.so`. System packages needed on
-Debian/Ubuntu: `libxkbcommon-x11-0`, `libxcb-xkb1`, plus the
-usual Chromium runtime libraries (nss, atk, gbm, asound).
+Debian/Ubuntu/Mint: `libxkbcommon-x11-0`, `libxcb-xkb1`, plus the
+usual Chromium runtime libraries (nss, atk, gbm, asound). On
+Mint these are typically already installed; if the binary panics
+with `libxkbcommon-x11.so could not be loaded`, install
+`libxkbcommon-x11-0`.
 
 Optional environment variables:
 
 - `SPIKE_IGNORE_CERT_ERRORS=1` — only for test environments
   behind a TLS-intercepting proxy. Never for real browsing.
-- `SPIKE_MARKER=/path` — writes a file when the main frame
-  finishes loading (used to time screenshots).
+- `SPIKE_MARKER=/path` — writes a file once the page has loaded
+  and painted non-blank content (used to time screenshots).
 - `SPIKE_CACHE=/path` — CEF root cache directory.
 - `CEF_PATH=/path` — CEF resources/locales location override.
 
@@ -92,4 +107,5 @@ Optional environment variables:
 
 Single spike crate at `crates/feathertab-spike`. It is not the
 `ft-core` / `ft-engine` / `ft-ui` structure from the requirement;
-that split starts once the embedding question is settled.
+that split starts now that the embedding question is settled:
+off-screen rendering into an egui texture is the path.
