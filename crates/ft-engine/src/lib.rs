@@ -574,7 +574,11 @@ impl Engine {
     /// `size` physical pixels, parented to the shell window
     /// `parent` (an X11 window id; 0 if unknown). `hidden` tabs
     /// load in the background without painting or taking focus.
-    /// Creating an id that already exists is a no-op.
+    /// Creating an id that already exists is a no-op. Returns
+    /// false when CEF refused to create the browser; the tab's
+    /// state is cleared in that case, so the caller can retry
+    /// (throttled — a persistent failure must not spin) instead
+    /// of the tab staying permanently browser-less.
     pub fn create_browser(
         &mut self,
         id: BrowserId,
@@ -582,9 +586,9 @@ impl Engine {
         size: (i32, i32),
         url: &str,
         hidden: bool,
-    ) {
+    ) -> bool {
         if self.states.contains_key(&id) {
-            return;
+            return true;
         }
         let shared = Arc::new(Mutex::new(Shared {
             size,
@@ -608,7 +612,7 @@ impl Engine {
             background_color: 0xffff_ffff,
             ..Default::default()
         };
-        if let Some(browser) = browser_host_create_browser_sync(
+        match browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
             Some(&url),
@@ -616,7 +620,15 @@ impl Engine {
             None,
             None,
         ) {
-            browsers().lock().unwrap().insert(id, browser);
+            Some(browser) => {
+                browsers().lock().unwrap().insert(id, browser);
+                true
+            }
+            None => {
+                eprintln!("[ft-engine] CEF refused to create browser {}", id.0);
+                self.states.remove(&id);
+                false
+            }
         }
     }
 

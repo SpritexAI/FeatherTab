@@ -24,6 +24,7 @@
 //!   the tab set / active tab / load state changes (screenshot
 //!   timing in tests)
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ft_core::{TabId, Tabs};
@@ -51,6 +52,10 @@ struct Shell {
     /// release must be forwarded too, wherever the pointer is,
     /// or CEF keeps believing the button is held.
     page_buttons_down: [bool; 3],
+    /// Frame count of each tab's last failed browser-creation
+    /// attempt, so a persistent CEF failure retries every few
+    /// seconds instead of every frame.
+    browser_retry_at: HashMap<TabId, u32>,
     /// Last frame's paint stats, for the marker file.
     last_paint: (u64, usize),
     last_marker_key: String,
@@ -77,6 +82,7 @@ impl Shell {
             texture: None,
             page_focused: true,
             page_buttons_down: [false; 3],
+            browser_retry_at: HashMap::new(),
             last_paint: (0, 0),
             last_marker_key: String::new(),
         }
@@ -140,6 +146,7 @@ impl Shell {
             return;
         };
         self.engine.close_browser(BrowserId(outcome.closed_id.0));
+        self.browser_retry_at.remove(&outcome.closed_id);
         eprintln!(
             "[feathertab] closed tab {}{}",
             outcome.closed_id.0,
@@ -252,13 +259,25 @@ impl Shell {
             .map(|tab| (tab.id, tab.url.clone()))
             .collect();
         for (id, url) in pending {
-            self.engine.create_browser(
+            // ~3 seconds between retries (frames run at ~60fps);
+            // the first attempt for a tab is always immediate.
+            if let Some(last) = self.browser_retry_at.get(&id) {
+                if self.frames.saturating_sub(*last) < 180 {
+                    continue;
+                }
+            }
+            let created = self.engine.create_browser(
                 BrowserId(id.0),
                 self.parent_xid.unwrap_or(0),
                 size,
                 &url,
                 id != active_id,
             );
+            if created {
+                self.browser_retry_at.remove(&id);
+            } else {
+                self.browser_retry_at.insert(id, self.frames);
+            }
         }
     }
 
