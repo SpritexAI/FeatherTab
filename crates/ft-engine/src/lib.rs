@@ -1,5 +1,5 @@
 //! FeatherTab engine: CEF off-screen rendering behind a small,
-//! CEF-free API.
+//! CEF-free API, one browser per tab.
 //!
 //! The spike (see `SPIKE.md`) settled the embedding question: a
 //! native X11 child window never paints, so CEF runs windowless
@@ -8,11 +8,16 @@
 //! with a real boundary around it:
 //!
 //! - **No CEF type appears in the public API.** Callers see
-//!   [`Engine`], [`EngineEvent`], [`PaintedFrame`] and plain input types.
+//!   [`Engine`], [`BrowserId`], [`EngineEvent`], [`PaintedFrame`]
+//!   and plain input types.
 //! - All `unsafe` and all CEF callbacks live here.
-//! - One browser for now (the core shell has one tab). The event
-//!   channel and frame slot are per-engine, so a browser-per-tab
-//!   split later stays inside this crate.
+//! - Every tab gets its own CEF browser, addressed by the
+//!   caller-chosen [`BrowserId`] (the shell passes its tab id).
+//!   Callbacks, painted frames and input are all routed by that
+//!   id, so an inactive tab keeps its own state and can never
+//!   paint over or navigate the tab being viewed. Inactive
+//!   browsers are told they are hidden (`was_hidden`), which
+//!   stops them painting until they are shown again.
 //!
 //! Known costs carried over from the spike: every paint copies the
 //! full frame (CEF buffer → owned `Vec`, then BGRA→RGBA on
@@ -21,10 +26,17 @@
 //! is where the RAM promise comes from; dirty-rect uploads are a
 //! later optimization, measured before it is claimed.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use cef::*;
+
+/// Identifies one browser (one tab) inside the engine. Chosen by
+/// the caller and never reused within a session — the shell uses
+/// its tab id, which has the same guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BrowserId(pub u64);
 
 /// How to start the engine. Paths and test-only switches are the
 /// caller's decision; nothing here reads the environment.
@@ -42,10 +54,20 @@ pub struct EngineConfig {
     pub ignore_certificate_errors: bool,
 }
 
-/// Events from CEF callbacks, drained by the shell each frame.
+/// One callback from one browser, drained by the shell each frame.
+/// `browser` says which tab it belongs to; events for a tab that
+/// has since closed are the shell's to drop.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EngineEvent {
+pub struct EngineEvent {
+    pub browser: BrowserId,
+    pub kind: EngineEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEventKind {
     BrowserCreated,
+    /// `on_before_close` fired; the browser is gone.
+    BrowserClosed,
     TitleChanged(String),
     AddressChanged(String),
     /// Favicon URLs the page declared. The shell draws a
@@ -63,10 +85,15 @@ pub enum EngineEvent {
         code: i32,
         url: String,
     },
-    /// A popup was refused (single-tab shell). The URL is reported
-    /// so the shell can surface it instead of dropping it silently.
-    PopupBlocked {
+    /// The page asked for a new window (`target=_blank`,
+    /// `window.open`, Ctrl+click, …). The CEF popup itself is
+    /// refused and the shell opens `url` in a new tab instead —
+    /// foreground, or background when CEF reported a background
+    /// disposition. Note the trade: the new tab has no
+    /// `window.opener` link back to this page.
+    PopupRequested {
         url: String,
+        background: bool,
     },
 }
 
@@ -77,7 +104,8 @@ pub struct PaintedFrame {
     pub height: usize,
     /// `width * height * 4` bytes, RGBA, opaque.
     pub rgba: Vec<u8>,
-    /// Monotonic paint counter; lets the shell skip re-uploads.
+    /// Monotonic paint counter for this browser; lets the shell
+    /// skip re-uploads.
     pub paint_count: u64,
     /// Pixels that are not pure white. Lets tests tell a painted
     /// page from a blank buffer without reading pixels back.
@@ -136,7 +164,9 @@ impl Modifiers {
     }
 }
 
-/// State shared between CEF callbacks and the shell thread.
+/// State shared between one browser's CEF callbacks and the shell
+/// thread. One per browser — a background tab's paint lands in
+/// its own slot, never the visible tab's.
 #[derive(Default)]
 struct Shared {
     /// Current view size in physical pixels, read by `view_rect`.
@@ -145,35 +175,36 @@ struct Shared {
     frame: Option<(usize, usize, Vec<u8>)>,
     paint_count: u64,
     non_white_pixels: usize,
-    /// Set by `on_before_close`; shutdown waits for it.
-    browser_closed: bool,
 }
 
 type SharedState = Arc<Mutex<Shared>>;
 type EventTx = mpsc::Sender<EngineEvent>;
 
-/// The single browser, kept alive for the window's lifetime.
-/// CEF callbacks and shell calls meet here.
-static BROWSER: OnceLock<Mutex<Option<Browser>>> = OnceLock::new();
+/// Every live browser, kept alive for its tab's lifetime. CEF
+/// callbacks (which run on CEF threads) and shell calls meet
+/// here. Entries are removed by `on_before_close`, which is also
+/// how [`shutdown`] knows every browser is really gone.
+static BROWSERS: OnceLock<Mutex<HashMap<BrowserId, Browser>>> = OnceLock::new();
 
-/// Set by `on_before_close`, waited on by [`shutdown`].
-static BROWSER_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn browser_slot() -> &'static Mutex<Option<Browser>> {
-    BROWSER.get_or_init(|| Mutex::new(None))
+fn browsers() -> &'static Mutex<HashMap<BrowserId, Browser>> {
+    BROWSERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn with_browser<R>(f: impl FnOnce(&Browser) -> R) -> Option<R> {
-    let guard = browser_slot().lock().unwrap();
-    guard.as_ref().map(f)
+/// Clone the browser handle out from under the lock, then act on
+/// it. Holding the map lock across a CEF call would deadlock if
+/// that call fired a callback that touched the map.
+fn browser(id: BrowserId) -> Option<Browser> {
+    browsers().lock().unwrap().get(&id).cloned()
 }
 
-fn with_host(f: impl FnOnce(&BrowserHost)) {
-    let _ = with_browser(|browser| {
-        if let Some(host) = browser.host() {
-            f(&host);
-        }
-    });
+fn with_host(id: BrowserId, f: impl FnOnce(&BrowserHost)) {
+    if let Some(host) = browser(id).and_then(|browser| browser.host()) {
+        f(&host);
+    }
+}
+
+fn send(tx: &EventTx, browser: BrowserId, kind: EngineEventKind) {
+    let _ = tx.send(EngineEvent { browser, kind });
 }
 
 wrap_app! {
@@ -213,24 +244,27 @@ wrap_app! {
 
 wrap_client! {
     struct EngineClient {
+        id: BrowserId,
         tx: EventTx,
         shared: SharedState,
+        hidden: bool,
     }
 
     impl Client {
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(EngineDisplayHandler::new(self.tx.clone()))
+            Some(EngineDisplayHandler::new(self.id, self.tx.clone()))
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(EngineLifeSpanHandler::new(
+                self.id,
                 self.tx.clone(),
-                self.shared.clone(),
+                self.hidden,
             ))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(EngineLoadHandler::new(self.tx.clone()))
+            Some(EngineLoadHandler::new(self.id, self.tx.clone()))
         }
 
         fn render_handler(&self) -> Option<RenderHandler> {
@@ -264,7 +298,8 @@ wrap_render_handler! {
             width: i32,
             height: i32,
         ) {
-            // Only the main view; popups are refused for now.
+            // Only the main view; CEF popups are refused and
+            // re-opened as tabs (see `on_before_popup`).
             if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
@@ -288,23 +323,28 @@ wrap_render_handler! {
 
 wrap_display_handler! {
     struct EngineDisplayHandler {
+        id: BrowserId,
         tx: EventTx,
     }
 
     impl DisplayHandler {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             let title = title.map(CefString::to_string).unwrap_or_default();
-            let _ = self.tx.send(EngineEvent::TitleChanged(title));
+            send(&self.tx, self.id, EngineEventKind::TitleChanged(title));
         }
 
         fn on_address_change(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
+            // Subframe navigations are not the tab's address.
+            if frame.map(|f| f.is_main()).unwrap_or(0) == 0 {
+                return;
+            }
             let url = url.map(CefString::to_string).unwrap_or_default();
-            let _ = self.tx.send(EngineEvent::AddressChanged(url));
+            send(&self.tx, self.id, EngineEventKind::AddressChanged(url));
         }
 
         fn on_favicon_urlchange(
@@ -315,34 +355,44 @@ wrap_display_handler! {
             let urls = icon_urls
                 .map(|urls| urls.clone().into_iter().collect())
                 .unwrap_or_default();
-            let _ = self.tx.send(EngineEvent::FaviconUrlsChanged(urls));
+            send(
+                &self.tx,
+                self.id,
+                EngineEventKind::FaviconUrlsChanged(urls),
+            );
         }
     }
 }
 
 wrap_life_span_handler! {
     struct EngineLifeSpanHandler {
+        id: BrowserId,
         tx: EventTx,
-        shared: SharedState,
+        hidden: bool,
     }
 
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser.as_ref() {
-                *browser_slot().lock().unwrap() = Some((*browser).clone());
+                browsers()
+                    .lock()
+                    .unwrap()
+                    .insert(self.id, (*browser).clone());
                 if let Some(host) = browser.host() {
-                    host.was_hidden(0);
-                    host.set_focus(1);
+                    // A background tab starts hidden and unfocused;
+                    // it loads, but does not paint or take input.
+                    host.was_hidden(i32::from(self.hidden));
+                    host.set_focus(i32::from(!self.hidden));
                 }
             }
-            let _ = self.tx.send(EngineEvent::BrowserCreated);
+            send(&self.tx, self.id, EngineEventKind::BrowserCreated);
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            self.shared.lock().unwrap().browser_closed = true;
-            BROWSER_CLOSED.store(true, std::sync::atomic::Ordering::SeqCst);
             // Release our strong handle; CEF is done with it.
-            *browser_slot().lock().unwrap() = None;
+            // This removal is what shutdown waits on.
+            browsers().lock().unwrap().remove(&self.id);
+            send(&self.tx, self.id, EngineEventKind::BrowserClosed);
         }
 
         fn on_before_popup(
@@ -352,7 +402,7 @@ wrap_life_span_handler! {
             _popup_id: i32,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
+            target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
@@ -361,9 +411,16 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
-            // Single-tab shell: refuse the popup, report the URL.
+            // Refuse the CEF popup window; the shell opens the
+            // URL in a new tab (background for Ctrl+click-style
+            // dispositions). Returning 1 cancels popup creation.
             let url = target_url.map(CefString::to_string).unwrap_or_default();
-            let _ = self.tx.send(EngineEvent::PopupBlocked { url });
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            send(
+                &self.tx,
+                self.id,
+                EngineEventKind::PopupRequested { url, background },
+            );
             1
         }
     }
@@ -371,6 +428,7 @@ wrap_life_span_handler! {
 
 wrap_load_handler! {
     struct EngineLoadHandler {
+        id: BrowserId,
         tx: EventTx,
     }
 
@@ -382,11 +440,15 @@ wrap_load_handler! {
             can_go_back: i32,
             can_go_forward: i32,
         ) {
-            let _ = self.tx.send(EngineEvent::LoadingChanged {
-                loading: is_loading != 0,
-                can_go_back: can_go_back != 0,
-                can_go_forward: can_go_forward != 0,
-            });
+            send(
+                &self.tx,
+                self.id,
+                EngineEventKind::LoadingChanged {
+                    loading: is_loading != 0,
+                    can_go_back: can_go_back != 0,
+                    can_go_forward: can_go_forward != 0,
+                },
+            );
         }
 
         fn on_load_end(
@@ -396,9 +458,13 @@ wrap_load_handler! {
             http_status_code: i32,
         ) {
             if frame.map(|f| f.is_main()).unwrap_or(0) != 0 {
-                let _ = self.tx.send(EngineEvent::LoadEnded {
-                    http_status: http_status_code,
-                });
+                send(
+                    &self.tx,
+                    self.id,
+                    EngineEventKind::LoadEnded {
+                        http_status: http_status_code,
+                    },
+                );
             }
         }
 
@@ -415,25 +481,39 @@ wrap_load_handler! {
                 // -3 is ERR_ABORTED: a navigation the user or a
                 // redirect replaced. Not an error worth surfacing.
                 if code != -3 {
-                    let _ = self.tx.send(EngineEvent::LoadError {
-                        code,
-                        url: failed_url.map(CefString::to_string).unwrap_or_default(),
-                    });
+                    send(
+                        &self.tx,
+                        self.id,
+                        EngineEventKind::LoadError {
+                            code,
+                            url: failed_url.map(CefString::to_string).unwrap_or_default(),
+                        },
+                    );
                 }
             }
         }
     }
 }
 
-/// The engine handle the shell owns. Create with [`Engine::initialize`]
-/// after [`run_subprocess_if_needed`], then [`Engine::create_browser`]
-/// once the window exists.
+/// Per-browser shell-side state: the callback-shared frame slot
+/// plus upload bookkeeping.
+struct BrowserState {
+    shared: SharedState,
+    last_uploaded_paint: u64,
+    /// Set when a tab becomes visible again: its stored frame
+    /// must be handed out once more even if it has not repainted,
+    /// or the shell would keep showing the previous tab's page.
+    force_frame: bool,
+}
+
+/// The engine handle the shell owns. Create with
+/// [`Engine::initialize`] after [`run_subprocess_if_needed`],
+/// then [`Engine::create_browser`] per tab once the window
+/// exists.
 pub struct Engine {
     tx: EventTx,
     rx: mpsc::Receiver<EngineEvent>,
-    shared: SharedState,
-    browser_started: bool,
-    last_uploaded_paint: u64,
+    states: HashMap<BrowserId, BrowserState>,
 }
 
 /// CEF subprocesses (renderer, GPU, …) re-exec this binary. Call
@@ -486,23 +566,44 @@ impl Engine {
         Ok(Self {
             tx,
             rx,
-            shared: Arc::new(Mutex::new(Shared::default())),
-            browser_started: false,
-            last_uploaded_paint: 0,
+            states: HashMap::new(),
         })
     }
 
-    /// Create the (single) windowless browser at `url`, sized
-    /// `size` physical pixels, parented to the shell window `parent`
-    /// (an X11 window id; 0 if unknown).
-    pub fn create_browser(&mut self, parent: u64, size: (i32, i32), url: &str) {
-        if self.browser_started {
-            return;
+    /// Create a windowless browser for tab `id` at `url`, sized
+    /// `size` physical pixels, parented to the shell window
+    /// `parent` (an X11 window id; 0 if unknown). `hidden` tabs
+    /// load in the background without painting or taking focus.
+    /// Creating an id that already exists is a no-op. Returns
+    /// false when CEF refused to create the browser; the tab's
+    /// state is cleared in that case, so the caller can retry
+    /// (throttled — a persistent failure must not spin) instead
+    /// of the tab staying permanently browser-less.
+    pub fn create_browser(
+        &mut self,
+        id: BrowserId,
+        parent: u64,
+        size: (i32, i32),
+        url: &str,
+        hidden: bool,
+    ) -> bool {
+        if self.states.contains_key(&id) {
+            return true;
         }
-        self.browser_started = true;
-        self.shared.lock().unwrap().size = size;
+        let shared = Arc::new(Mutex::new(Shared {
+            size,
+            ..Shared::default()
+        }));
+        self.states.insert(
+            id,
+            BrowserState {
+                shared: shared.clone(),
+                last_uploaded_paint: 0,
+                force_frame: false,
+            },
+        );
         let window_info = WindowInfo::default().set_as_windowless(parent as _);
-        let mut client = EngineClient::new(self.tx.clone(), self.shared.clone());
+        let mut client = EngineClient::new(id, self.tx.clone(), shared, hidden);
         let url = CefString::from(url);
         let settings = BrowserSettings {
             windowless_frame_rate: 30,
@@ -511,21 +612,60 @@ impl Engine {
             background_color: 0xffff_ffff,
             ..Default::default()
         };
-        let browser = browser_host_create_browser_sync(
+        match browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
             Some(&url),
             Some(&settings),
             None,
             None,
-        );
-        if let Some(browser) = browser {
-            *browser_slot().lock().unwrap() = Some(browser);
+        ) {
+            Some(browser) => {
+                browsers().lock().unwrap().insert(id, browser);
+                true
+            }
+            None => {
+                eprintln!("[ft-engine] CEF refused to create browser {}", id.0);
+                self.states.remove(&id);
+                false
+            }
         }
     }
 
-    pub fn browser_started(&self) -> bool {
-        self.browser_started
+    pub fn has_browser(&self, id: BrowserId) -> bool {
+        self.states.contains_key(&id)
+    }
+
+    /// Close tab `id`'s browser. The shell-side state goes now;
+    /// the CEF handle is released by `on_before_close`. Closing
+    /// an unknown id is a no-op.
+    pub fn close_browser(&mut self, id: BrowserId) {
+        self.states.remove(&id);
+        with_host(id, |host| host.close_browser(1));
+    }
+
+    /// Make tab `id` the visible one: unhide it, focus it, ask
+    /// for a repaint, and hand its stored frame out again on the
+    /// next [`Engine::take_frame`] even before that repaint.
+    pub fn show_browser(&mut self, id: BrowserId) {
+        if let Some(state) = self.states.get_mut(&id) {
+            state.force_frame = true;
+        }
+        with_host(id, |host| {
+            host.was_hidden(0);
+            host.set_focus(1);
+            host.invalidate(PaintElementType::VIEW);
+        });
+    }
+
+    /// Hide tab `id` (another tab is being viewed): it stops
+    /// painting and gives up keyboard focus, but keeps its page,
+    /// history and loading state.
+    pub fn hide_browser(&self, id: BrowserId) {
+        with_host(id, |host| {
+            host.set_focus(0);
+            host.was_hidden(1);
+        });
     }
 
     /// Run pending CEF work on the shell thread. Call every frame.
@@ -538,13 +678,15 @@ impl Engine {
         self.rx.try_iter().collect()
     }
 
-    /// The newest painted frame, if one arrived since the last call.
-    /// Converts BGRA (CEF) to RGBA (egui) here so the shell never
-    /// touches CEF pixel formats.
-    pub fn take_frame(&mut self) -> Option<PaintedFrame> {
+    /// The newest painted frame of tab `id`, if one arrived since
+    /// the last call (or the tab was just shown again). Converts
+    /// BGRA (CEF) to RGBA (egui) here so the shell never touches
+    /// CEF pixel formats.
+    pub fn take_frame(&mut self, id: BrowserId) -> Option<PaintedFrame> {
+        let state = self.states.get_mut(&id)?;
         let (width, height, bgra, paint_count, non_white_pixels) = {
-            let shared = self.shared.lock().unwrap();
-            if shared.paint_count == self.last_uploaded_paint {
+            let shared = state.shared.lock().unwrap();
+            if shared.paint_count == state.last_uploaded_paint && !state.force_frame {
                 return None;
             }
             match &shared.frame {
@@ -563,7 +705,8 @@ impl Engine {
             px.swap(0, 2);
             px[3] = 0xff;
         }
-        self.last_uploaded_paint = paint_count;
+        state.last_uploaded_paint = paint_count;
+        state.force_frame = false;
         Some(PaintedFrame {
             width,
             height,
@@ -573,55 +716,67 @@ impl Engine {
         })
     }
 
-    /// Tell CEF the page area changed size (physical pixels).
-    pub fn resize(&self, size: (i32, i32)) {
-        self.shared.lock().unwrap().size = size;
-        with_host(|host| host.was_resized());
+    /// Tell every browser the page area changed size (physical
+    /// pixels). Hidden tabs record the size and repaint at it
+    /// when shown.
+    pub fn resize_all(&self, size: (i32, i32)) {
+        for (id, state) in &self.states {
+            state.shared.lock().unwrap().size = size;
+            with_host(*id, |host| host.was_resized());
+        }
     }
 
-    pub fn navigate(&self, url: &str) {
+    pub fn navigate(&self, id: BrowserId, url: &str) {
         let url = CefString::from(url);
-        let _ = with_browser(|browser| {
-            if let Some(frame) = browser.main_frame() {
-                frame.load_url(Some(&url));
-            }
-        });
+        if let Some(frame) = browser(id).and_then(|browser| browser.main_frame()) {
+            frame.load_url(Some(&url));
+        }
     }
 
-    pub fn go_back(&self) {
-        let _ = with_browser(|browser| browser.go_back());
+    pub fn go_back(&self, id: BrowserId) {
+        if let Some(browser) = browser(id) {
+            browser.go_back();
+        }
     }
 
-    pub fn go_forward(&self) {
-        let _ = with_browser(|browser| browser.go_forward());
+    pub fn go_forward(&self, id: BrowserId) {
+        if let Some(browser) = browser(id) {
+            browser.go_forward();
+        }
     }
 
-    pub fn reload(&self) {
-        let _ = with_browser(|browser| browser.reload());
+    pub fn reload(&self, id: BrowserId) {
+        if let Some(browser) = browser(id) {
+            browser.reload();
+        }
     }
 
-    pub fn stop_load(&self) {
-        let _ = with_browser(|browser| browser.stop_load());
+    pub fn stop_load(&self, id: BrowserId) {
+        if let Some(browser) = browser(id) {
+            browser.stop_load();
+        }
     }
 
-    pub fn set_focus(&self, focused: bool) {
-        with_host(|host| host.set_focus(i32::from(focused)));
+    pub fn set_focus(&self, id: BrowserId, focused: bool) {
+        with_host(id, |host| host.set_focus(i32::from(focused)));
     }
 
-    // -- Input forwarding. Coordinates are physical pixels relative
-    // to the page area's top-left corner.
+    // -- Input forwarding, to the tab being viewed. Coordinates
+    // are physical pixels relative to the page area's top-left.
 
-    pub fn mouse_move(&self, x: i32, y: i32, modifiers: Modifiers) {
+    pub fn mouse_move(&self, id: BrowserId, x: i32, y: i32, modifiers: Modifiers) {
         let event = MouseEvent {
             x,
             y,
             modifiers: modifiers.to_cef_flags(),
         };
-        with_host(|host| host.send_mouse_move_event(Some(&event), 0));
+        with_host(id, |host| host.send_mouse_move_event(Some(&event), 0));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mouse_click(
         &self,
+        id: BrowserId,
         x: i32,
         y: i32,
         button: MouseButton,
@@ -649,22 +804,32 @@ impl Engine {
             MouseButton::Middle => MouseButtonType::MIDDLE,
             MouseButton::Right => MouseButtonType::RIGHT,
         };
-        with_host(|host| {
+        with_host(id, |host| {
             host.send_mouse_click_event(Some(&event), button, i32::from(mouse_up), click_count)
         });
     }
 
-    pub fn mouse_wheel(&self, x: i32, y: i32, delta_x: i32, delta_y: i32, modifiers: Modifiers) {
+    pub fn mouse_wheel(
+        &self,
+        id: BrowserId,
+        x: i32,
+        y: i32,
+        delta_x: i32,
+        delta_y: i32,
+        modifiers: Modifiers,
+    ) {
         let event = MouseEvent {
             x,
             y,
             modifiers: modifiers.to_cef_flags(),
         };
-        with_host(|host| host.send_mouse_wheel_event(Some(&event), delta_x, delta_y));
+        with_host(id, |host| {
+            host.send_mouse_wheel_event(Some(&event), delta_x, delta_y)
+        });
     }
 
     /// A typed character (from text input, IME composed text, …).
-    pub fn key_char(&self, ch: char, modifiers: Modifiers) {
+    pub fn key_char(&self, id: BrowserId, ch: char, modifiers: Modifiers) {
         let mut event = KeyEvent {
             size: std::mem::size_of::<KeyEvent>(),
             type_: KeyEventType::CHAR,
@@ -676,7 +841,7 @@ impl Engine {
             unmodified_character: ch as u16,
             focus_on_editable_field: 0,
         };
-        with_host(|host| {
+        with_host(id, |host| {
             host.send_key_event(Some(&event));
             event.type_ = KeyEventType::KEYUP;
             host.send_key_event(Some(&event));
@@ -686,7 +851,13 @@ impl Engine {
     /// A non-character key (arrows, Backspace, Enter, shortcuts).
     /// `windows_key_code` is the VK_* code Chromium expects; the
     /// shell maps its key type to VK codes.
-    pub fn key_raw(&self, windows_key_code: i32, pressed: bool, modifiers: Modifiers) {
+    pub fn key_raw(
+        &self,
+        id: BrowserId,
+        windows_key_code: i32,
+        pressed: bool,
+        modifiers: Modifiers,
+    ) {
         let event = KeyEvent {
             size: std::mem::size_of::<KeyEvent>(),
             type_: if pressed {
@@ -702,29 +873,31 @@ impl Engine {
             unmodified_character: 0,
             focus_on_editable_field: 0,
         };
-        with_host(|host| host.send_key_event(Some(&event)));
+        with_host(id, |host| host.send_key_event(Some(&event)));
     }
 }
 
 /// Shut CEF down. Call after the window closes.
 ///
 /// CEF requires every browser to be closed before shutdown, so
-/// this asks the browser to close (forced — the window is already
-/// gone), pumps the message loop until `on_before_close` reports
-/// the browser closed, and only then shuts CEF down. There is no
-/// timeout fallback: shutting CEF down with a live browser is
-/// exactly the crash this ordering exists to prevent.
+/// this asks each remaining browser to close (forced — the
+/// window is already gone), pumps the message loop until
+/// `on_before_close` has removed every browser, and only then
+/// shuts CEF down. There is no timeout fallback: shutting CEF
+/// down with a live browser is exactly the crash this ordering
+/// exists to prevent.
 pub fn shutdown() {
-    let browser = browser_slot().lock().unwrap().clone();
-    if let Some(browser) = browser {
+    let remaining: Vec<(BrowserId, Browser)> = browsers()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, browser)| (*id, browser.clone()))
+        .collect();
+    for (id, browser) in remaining {
         match browser.host() {
             Some(host) => {
-                eprintln!("[ft-engine] closing browser");
+                eprintln!("[ft-engine] closing browser {}", id.0);
                 host.close_browser(1);
-                while !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
-                    do_message_loop_work();
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
             }
             None => {
                 // No host means there is nothing to ask to close
@@ -732,12 +905,16 @@ pub fn shutdown() {
                 // would hang exit forever. Release the handle and
                 // proceed — this state should not occur for a
                 // created browser.
-                eprintln!("[ft-engine] browser has no host at shutdown");
+                eprintln!("[ft-engine] browser {} has no host at shutdown", id.0);
+                browsers().lock().unwrap().remove(&id);
             }
         }
     }
-    *browser_slot().lock().unwrap() = None;
-    eprintln!("[ft-engine] browser closed, shutting CEF down");
+    while !browsers().lock().unwrap().is_empty() {
+        do_message_loop_work();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    eprintln!("[ft-engine] all browsers closed, shutting CEF down");
     shutdown_cef();
     eprintln!("[ft-engine] CEF shut down");
 }
