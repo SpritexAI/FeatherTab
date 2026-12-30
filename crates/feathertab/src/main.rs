@@ -34,6 +34,10 @@ struct Shell {
     last_size: Option<(i32, i32)>,
     texture: Option<egui::TextureHandle>,
     page_focused: bool,
+    /// Buttons whose press was forwarded to the page. Their
+    /// release must be forwarded too, wherever the pointer is,
+    /// or CEF keeps believing the button is held.
+    page_buttons_down: [bool; 3],
     loaded: bool,
     marker_written: bool,
     start_url: String,
@@ -59,6 +63,7 @@ impl Shell {
             last_size: None,
             texture: None,
             page_focused: true,
+            page_buttons_down: [false; 3],
             loaded: false,
             marker_written: false,
             start_url,
@@ -218,11 +223,14 @@ impl Shell {
             let (x, y) = to_view(pos);
             self.engine.mouse_move(x, y, modifiers);
         }
-        for (button, engine_button) in [
+        for (index, (button, engine_button)) in [
             (egui::PointerButton::Primary, MouseButton::Left),
             (egui::PointerButton::Secondary, MouseButton::Right),
             (egui::PointerButton::Middle, MouseButton::Middle),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             // Note: not `is_pointer_button_down_on` — a fast click
             // can press and release inside one frame batch, by
             // which time the button is no longer "down on" the
@@ -238,18 +246,26 @@ impl Shell {
                     } else {
                         1
                     };
+                    self.page_buttons_down[index] = true;
                     self.engine
                         .mouse_click(x, y, engine_button, false, clicks, modifiers);
                 }
             }
-            if ui.input(|i| i.pointer.button_released(button)) {
-                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                    if rect.contains(pos) {
-                        let (x, y) = to_view(pos);
-                        self.engine
-                            .mouse_click(x, y, engine_button, true, 1, modifiers);
-                    }
-                }
+            if ui.input(|i| i.pointer.button_released(button)) && self.page_buttons_down[index] {
+                self.page_buttons_down[index] = false;
+                // Forward the release wherever the pointer is —
+                // clamped to the page edge when it has left the
+                // rect — so CEF never keeps a stuck button.
+                let pos = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .unwrap_or(rect.center());
+                let clamped = egui::pos2(
+                    pos.x.clamp(rect.min.x, rect.max.x),
+                    pos.y.clamp(rect.min.y, rect.max.y),
+                );
+                let (x, y) = to_view(clamped);
+                self.engine
+                    .mouse_click(x, y, engine_button, true, 1, modifiers);
             }
         }
         if response.hovered() {

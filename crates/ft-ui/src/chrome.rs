@@ -166,7 +166,7 @@ impl Chrome {
                 );
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.address_text)
-                        .id(egui::Id::new("ft-address-bar"))
+                        .id(egui::Id::unique("ft-address-bar"))
                         .frame(egui::Frame::NONE)
                         .font(theme::font_address())
                         .text_color(theme::TEXT)
@@ -177,7 +177,7 @@ impl Chrome {
                     response.request_focus();
                     // Select the whole address, like every browser:
                     // Ctrl+L then typing replaces it.
-                    let id = egui::Id::new("ft-address-bar");
+                    let id = egui::Id::unique("ft-address-bar");
                     if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
                         let end = egui::text::CCursor::new(self.address_text.chars().count());
                         state

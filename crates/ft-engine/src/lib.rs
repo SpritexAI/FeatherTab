@@ -145,6 +145,8 @@ struct Shared {
     frame: Option<(usize, usize, Vec<u8>)>,
     paint_count: u64,
     non_white_pixels: usize,
+    /// Set by `on_before_close`; shutdown waits for it.
+    browser_closed: bool,
 }
 
 type SharedState = Arc<Mutex<Shared>>;
@@ -153,6 +155,9 @@ type EventTx = mpsc::Sender<EngineEvent>;
 /// The single browser, kept alive for the window's lifetime.
 /// CEF callbacks and shell calls meet here.
 static BROWSER: OnceLock<Mutex<Option<Browser>>> = OnceLock::new();
+
+/// Set by `on_before_close`, waited on by [`shutdown`].
+static BROWSER_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn browser_slot() -> &'static Mutex<Option<Browser>> {
     BROWSER.get_or_init(|| Mutex::new(None))
@@ -218,7 +223,10 @@ wrap_client! {
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(EngineLifeSpanHandler::new(self.tx.clone()))
+            Some(EngineLifeSpanHandler::new(
+                self.tx.clone(),
+                self.shared.clone(),
+            ))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
@@ -315,6 +323,7 @@ wrap_display_handler! {
 wrap_life_span_handler! {
     struct EngineLifeSpanHandler {
         tx: EventTx,
+        shared: SharedState,
     }
 
     impl LifeSpanHandler {
@@ -327,6 +336,13 @@ wrap_life_span_handler! {
                 }
             }
             let _ = self.tx.send(EngineEvent::BrowserCreated);
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            self.shared.lock().unwrap().browser_closed = true;
+            BROWSER_CLOSED.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Release our strong handle; CEF is done with it.
+            *browser_slot().lock().unwrap() = None;
         }
 
         fn on_before_popup(
@@ -690,12 +706,35 @@ impl Engine {
     }
 }
 
-/// Shut CEF down. Call after the window closes. Browsers may still
-/// be closing; strict close-then-shutdown ordering is later work,
-/// same as the spike.
+/// Shut CEF down. Call after the window closes.
+///
+/// CEF requires every browser to be closed before shutdown, so
+/// this asks the browser to close (forced — the window is already
+/// gone), pumps the message loop until `on_before_close` reports
+/// the browser closed, and only then shuts CEF down. The wait is
+/// bounded so a stuck browser cannot hang process exit forever.
 pub fn shutdown() {
+    let browser = browser_slot().lock().unwrap().clone();
+    if let Some(browser) = browser {
+        if let Some(host) = browser.host() {
+            eprintln!("[ft-engine] closing browser");
+            host.close_browser(1);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            do_message_loop_work();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
+            eprintln!("[ft-engine] browser did not report close before shutdown");
+        }
+    }
     *browser_slot().lock().unwrap() = None;
+    eprintln!("[ft-engine] browser closed, shutting CEF down");
     shutdown_cef();
+    eprintln!("[ft-engine] CEF shut down");
 }
 
 fn shutdown_cef() {
