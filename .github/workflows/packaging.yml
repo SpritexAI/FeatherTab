@@ -1,0 +1,57 @@
+name: Packaging
+
+# Builds the .deb and AppImage and uploads them as workflow
+# artifacts. Manual runs package the current ref; pushing a
+# version tag (v0.1.0) packages that release. Artifacts only —
+# publishing a GitHub Release stays a deliberate human step.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Package — .deb and AppImage (amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-x11-dev libxcb-xkb-dev libxkbcommon-dev \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libgbm1 libasound2t64 \
+            libx11-dev libxcb1-dev libgl1-mesa-dev \
+            python3-pil file
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release build
+        run: cargo build --release
+      - name: Build .deb
+        run: SKIP_BUILD=1 ./packaging/build-deb.sh
+      - name: Build AppImage
+        run: SKIP_BUILD=1 ./packaging/build-appimage.sh
+      - name: Inspect packages
+        run: |
+          ls -lh dist/
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb | head -n 40
+          file dist/*.AppImage
+          (cd dist && sha256sum *.deb *.AppImage > SHA256SUMS && cat SHA256SUMS)
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: feathertab-linux-amd64
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+            dist/SHA256SUMS
+          if-no-files-found: error

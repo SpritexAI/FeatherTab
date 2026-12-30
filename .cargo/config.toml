@@ -1,0 +1,8 @@
+# The CEF runtime (libcef.so and friends) always lives next to
+# the feathertab binary: in target/<profile> during development,
+# in /usr/lib/feathertab in the .deb, and in usr/lib/feathertab
+# inside the AppImage. An $ORIGIN runpath lets the loader find
+# libcef.so there without LD_LIBRARY_PATH, which is what makes
+# the packaged layouts relocatable. See packaging/README.md.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
