@@ -3,20 +3,31 @@
 //! One window, many tabs: dark egui chrome (`ft-ui`) over CEF
 //! pages rendered off-screen into a texture (`ft-engine`, one
 //! browser per tab), with tab state in `ft-core`. Inactive tabs
-//! keep their page and history and are hidden from CEF so they
-//! stop painting. History, bookmarks and settings persist in a
-//! local SQLite profile (`ft-core` store); tab sleep and the
-//! New Tab page are later steps in REQUIREMENT.md. Until the New Tab page lands, a
+//! are hidden from CEF so they stop painting, and after the
+//! configured inactivity (30 minutes by default) they sleep:
+//! their CEF browser is closed and only the saved URL/title
+//! remain, until a click wakes them and the browser is
+//! recreated at that URL. The toolbar RAM pill shows the real
+//! process-tree RSS and the asleep count. History, bookmarks
+//! and settings persist in a local SQLite profile (`ft-core`
+//! store); the New Tab page is a later step in REQUIREMENT.md.
+//! Until the New Tab page lands, a
 //! new tab is `about:blank` with an empty, focused address bar.
 //! Closing the last tab opens a fresh one; the window stays open.
 //!
 //! Shortcuts: Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab /
 //! Ctrl+Shift+Tab cycle, Ctrl+1…8 jump, Ctrl+9 last tab,
-//! Ctrl+L address bar, Ctrl+R / F5 reload, Ctrl+D bookmark.
+//! Ctrl+L address bar, Ctrl+R / F5 reload, Ctrl+D bookmark,
+//! Ctrl+Shift+S sleep inactive tabs now.
 //!
 //! Environment variables (testing and packaging hooks, not user
 //! settings):
 //! - `FEATHERTAB_START_URL` — first page (default example.com)
+//! - `FEATHERTAB_START_URLS` — comma-separated extra pages,
+//!   opened as background tabs at startup (testing hook)
+//! - `FEATHERTAB_SLEEP_AFTER_SECS` — tab-sleep timeout override
+//!   in seconds, for testing; the user setting is
+//!   `sleep_timeout_minutes` in the profile (default 30)
 //! - `FEATHERTAB_CACHE` — CEF cache directory
 //! - `FEATHERTAB_DB` — profile database path (default:
 //!   `$XDG_DATA_HOME/feathertab/feathertab.db`)
@@ -30,7 +41,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ft_core::{default_db_path, Bookmark, Settings, Store, Suggestion, TabId, Tabs};
+use ft_core::{
+    default_db_path, process_tree_rss_bytes, Bookmark, Settings, Store, Suggestion, TabId, Tabs,
+};
 use ft_engine::{BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton};
 use ft_ui::{theme, Chrome, ChromeAction, ChromeData};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -48,10 +61,20 @@ struct Shell {
     /// Cached bookmarks for the bar, refreshed on toggle.
     bookmarks: Vec<Bookmark>,
     /// Loaded once at startup; the settings UI is a later step.
-    /// `sleep_timeout_minutes` is consumed by tab sleep (next
-    /// step); `search_engine` is stored but unused until the
-    /// engine choice is decided.
+    /// `search_engine` is stored but unused until the engine
+    /// choice is decided.
     settings: Settings,
+    /// Inactivity before an inactive tab sleeps, in seconds:
+    /// `FEATHERTAB_SLEEP_AFTER_SECS` when set (testing), else
+    /// the profile's `sleep_timeout_minutes` (default 30 min).
+    sleep_after_secs: u64,
+    /// Monotonic start; tab-sleep clock seconds are elapsed
+    /// time since here, immune to wall-clock changes.
+    started: std::time::Instant,
+    /// Latest process-tree RSS sample for the RAM pill,
+    /// refreshed about once a second.
+    ram_bytes: Option<u64>,
+    last_ram_sample: Option<std::time::Instant>,
     /// Last URL recorded to history per tab, so repeated
     /// address-change callbacks for one navigation count once.
     last_recorded: HashMap<TabId, String>,
@@ -85,7 +108,12 @@ struct Shell {
 }
 
 impl Shell {
-    fn new(cc: &eframe::CreationContext<'_>, engine: Engine, start_url: String) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        engine: Engine,
+        start_url: String,
+        start_urls: Vec<String>,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
         let parent_xid = cc.winit_window().and_then(|window| {
             let handle = window.window_handle().ok()?;
@@ -120,14 +148,31 @@ impl Shell {
                 (None, Vec::new(), Settings::default())
             }
         };
+        let sleep_after_secs = std::env::var("FEATHERTAB_SLEEP_AFTER_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or_else(|| u64::from(settings.sleep_timeout_minutes) * 60);
+        eprintln!(
+            "[feathertab] tab sleep after {sleep_after_secs}s inactive (Ctrl+Shift+S sleeps now)"
+        );
+        let mut tabs = Tabs::new(start_url.clone());
+        tabs.note_activity(0);
+        for url in &start_urls {
+            tabs.open_background(url.clone());
+        }
         Self {
             engine,
             store,
             bookmarks,
             settings,
+            sleep_after_secs,
+            started: std::time::Instant::now(),
+            ram_bytes: None,
+            last_ram_sample: None,
             last_recorded: HashMap::new(),
             recorded_this_load: HashMap::new(),
-            tabs: Tabs::new(start_url.clone()),
+            tabs,
             chrome: Chrome::new(&start_url),
             parent_xid,
             frames: 0,
@@ -158,6 +203,18 @@ impl Shell {
     /// user is about to type; otherwise the page gets the keys.
     fn after_active_changed(&mut self, ctx: &egui::Context, focus_address: bool) {
         let active_id = self.tabs.active().id;
+        // Clicking (or cycling/closing onto) a sleeping tab
+        // wakes it: `ensure_browsers` recreates its browser at
+        // the saved URL this frame. The wake reload is not a
+        // new visit, so history must not count it again.
+        if self.tabs.wake(active_id, self.now_secs()) {
+            self.recorded_this_load.insert(active_id, true);
+            eprintln!(
+                "[feathertab] woke tab {} ({})",
+                active_id.0,
+                self.tabs.active().url
+            );
+        }
         let others: Vec<TabId> = self
             .tabs
             .iter()
@@ -219,6 +276,67 @@ impl Shell {
     fn activate_tab(&mut self, ctx: &egui::Context, id: TabId) {
         if id != self.tabs.active().id && self.tabs.activate_by_id(id) {
             self.after_active_changed(ctx, false);
+        }
+    }
+
+    /// Monotonic seconds since startup: the tab-sleep clock.
+    fn now_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    /// Put tabs to sleep: model first (it refuses the active,
+    /// pinned, audible and loading tabs), then close the CEF
+    /// browser of each tab that actually slept. That close is
+    /// where the RAM goes back.
+    fn sleep_tabs(&mut self, ids: Vec<TabId>) {
+        for id in ids {
+            if self.tabs.sleep_tab(id) {
+                self.engine.close_browser(BrowserId(id.0));
+                self.browser_retry_at.remove(&id);
+                let url = self
+                    .tabs
+                    .get(id)
+                    .map(|tab| tab.url.clone())
+                    .unwrap_or_default();
+                eprintln!("[feathertab] tab {} asleep ({url})", id.0);
+            }
+        }
+    }
+
+    /// Automatic sleep: inactive tabs past the timeout.
+    /// Checked every frame; the decision is a cheap scan and
+    /// the clock only moves once a second.
+    fn check_tab_sleep(&mut self) {
+        let due = self
+            .tabs
+            .sleep_candidates(self.now_secs(), self.sleep_after_secs);
+        if !due.is_empty() {
+            self.sleep_tabs(due);
+        }
+    }
+
+    /// Ctrl+Shift+S: sleep every inactive tab now.
+    fn sleep_inactive_now(&mut self) {
+        let ids = self.tabs.sleep_inactive(self.now_secs());
+        // sleep_inactive already marked them asleep in the
+        // model; close their browsers directly.
+        for id in ids {
+            self.engine.close_browser(BrowserId(id.0));
+            self.browser_retry_at.remove(&id);
+            eprintln!("[feathertab] tab {} asleep (manual)", id.0);
+        }
+    }
+
+    /// Refresh the RAM pill sample about once a second. The
+    /// /proc walk is a few hundred small file reads; once a
+    /// second it is noise, every frame it would not be.
+    fn sample_ram(&mut self) {
+        let due = self
+            .last_ram_sample
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
+        if due {
+            self.last_ram_sample = Some(std::time::Instant::now());
+            self.ram_bytes = process_tree_rss_bytes(std::process::id());
         }
     }
 
@@ -350,6 +468,16 @@ impl Shell {
                 ChromeAction::ActivateTab(id) => self.activate_tab(ctx, id),
                 ChromeAction::CloseTab(id) => self.close_tab(ctx, id),
                 ChromeAction::ToggleBookmark => self.toggle_bookmark_current(),
+                ChromeAction::TogglePin => {
+                    let id = self.tabs.active().id;
+                    if let Some(pinned) = self.tabs.toggle_pinned(id) {
+                        eprintln!(
+                            "[feathertab] tab {} {}",
+                            id.0,
+                            if pinned { "pinned" } else { "unpinned" }
+                        );
+                    }
+                }
             }
         }
     }
@@ -391,8 +519,10 @@ impl Shell {
     }
 
     /// Create browsers for tabs that do not have one yet (the
-    /// first tab, new tabs, popup tabs, the fresh replacement).
-    /// Waits for the window to map first, like the core shell.
+    /// first tab, new tabs, popup tabs, the fresh replacement,
+    /// a just-woken tab at its saved URL). Sleeping tabs are
+    /// skipped — having no browser is the point. Waits for the
+    /// window to map first, like the core shell.
     fn ensure_browsers(&mut self, size: (i32, i32)) {
         if self.frames <= 15 {
             return;
@@ -401,7 +531,7 @@ impl Shell {
         let pending: Vec<(TabId, String)> = self
             .tabs
             .iter()
-            .filter(|tab| !self.engine.has_browser(BrowserId(tab.id.0)))
+            .filter(|tab| !tab.asleep && !self.engine.has_browser(BrowserId(tab.id.0)))
             .map(|tab| (tab.id, tab.url.clone()))
             .collect();
         for (id, url) in pending {
@@ -456,7 +586,7 @@ impl Shell {
             .and_then(|store| store.history_count().ok())
             .unwrap_or(0);
         let key = format!(
-            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} search={} theme={} url={} title={}",
+            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} asleep={} ram_mb={} pinned={} search={} theme={} url={} title={}",
             self.tabs.len(),
             self.tabs.active_index(),
             active.loading,
@@ -464,6 +594,9 @@ impl Shell {
             self.bookmarks.len(),
             history,
             self.settings.sleep_timeout_minutes,
+            self.tabs.asleep_count(),
+            self.ram_bytes.map(|b| b / (1024 * 1024)).unwrap_or(0),
+            active.pinned,
             self.settings.search_engine,
             self.settings.theme,
             active.url,
@@ -495,6 +628,7 @@ impl Shell {
             FocusAddress,
             Reload,
             ToggleBookmark,
+            SleepInactive,
         }
         let shortcuts: Vec<Shortcut> = ctx.input(|i| {
             let mut found = Vec::new();
@@ -516,6 +650,9 @@ impl Shell {
                         egui::Key::L if modifiers.ctrl => Some(Shortcut::FocusAddress),
                         egui::Key::R if modifiers.ctrl => Some(Shortcut::Reload),
                         egui::Key::D if modifiers.ctrl => Some(Shortcut::ToggleBookmark),
+                        egui::Key::S if modifiers.ctrl && modifiers.shift => {
+                            Some(Shortcut::SleepInactive)
+                        }
                         egui::Key::F5 => Some(Shortcut::Reload),
                         egui::Key::Num1 if modifiers.ctrl => Some(Shortcut::Jump(0)),
                         egui::Key::Num2 if modifiers.ctrl => Some(Shortcut::Jump(1)),
@@ -576,6 +713,7 @@ impl Shell {
                 }
                 Shortcut::Reload => self.engine.reload(self.active_browser()),
                 Shortcut::ToggleBookmark => self.toggle_bookmark_current(),
+                Shortcut::SleepInactive => self.sleep_inactive_now(),
             }
         }
     }
@@ -701,6 +839,9 @@ impl Shell {
                     ..
                 } => {
                     // Shell shortcuts are not page input.
+                    if key_modifiers.ctrl && key_modifiers.shift && key == egui::Key::S {
+                        continue;
+                    }
                     if key_modifiers.ctrl
                         && matches!(
                             key,
@@ -746,6 +887,8 @@ impl eframe::App for Shell {
         self.engine.pump();
         self.drain_engine_events(&ctx);
         self.handle_shortcuts(&ctx);
+        self.check_tab_sleep();
+        self.sample_ram();
         // CEF callbacks arrive on CEF threads; poll every frame.
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
@@ -754,6 +897,8 @@ impl eframe::App for Shell {
             bookmarks: &self.bookmarks,
             suggestions: &suggestions,
             current_bookmarked: self.current_bookmarked(),
+            ram_bytes: self.ram_bytes,
+            asleep_count: self.tabs.asleep_count(),
         };
         let actions = self.chrome.show(ui, &self.tabs, &data);
         self.run_chrome_actions(&ctx, actions);
@@ -932,6 +1077,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("[feathertab] CEF initialized (windowless)");
 
     let start_url = std::env::var("FEATHERTAB_START_URL").unwrap_or_else(|_| START_URL.to_owned());
+    let start_urls: Vec<String> = std::env::var("FEATHERTAB_START_URLS")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -948,7 +1103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = eframe::run_native(
         "FeatherTab",
         options,
-        Box::new(move |cc| Ok(Box::new(Shell::new(cc, engine, start_url)))),
+        Box::new(move |cc| Ok(Box::new(Shell::new(cc, engine, start_url, start_urls)))),
     );
 
     ft_engine::shutdown();
