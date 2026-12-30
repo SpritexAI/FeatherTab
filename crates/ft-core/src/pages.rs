@@ -126,7 +126,10 @@ pub fn format_clock(unix_secs: i64, utc_offset_secs: i64) -> String {
 pub fn bookmark_folders(bookmarks: &[Bookmark]) -> Vec<(String, usize)> {
     let mut folders: Vec<(String, usize)> = Vec::new();
     for bookmark in bookmarks {
-        match folders.iter_mut().find(|(name, _)| *name == bookmark.folder) {
+        match folders
+            .iter_mut()
+            .find(|(name, _)| *name == bookmark.folder)
+        {
             Some((_, count)) => *count += 1,
             None => folders.push((bookmark.folder.clone(), 1)),
         }
@@ -207,7 +210,10 @@ pub fn permission_prompt_text(origin: &str, kinds: &[PermissionKind]) -> (String
         phrases.push("your camera and microphone".to_owned());
     }
     for kind in kinds {
-        if has_camera && has_microphone && matches!(kind, PermissionKind::Camera | PermissionKind::Microphone) {
+        if has_camera
+            && has_microphone
+            && matches!(kind, PermissionKind::Camera | PermissionKind::Microphone)
+        {
             continue;
         }
         let phrase = kind.phrase();
@@ -276,7 +282,10 @@ mod tests {
         // 07:00 UTC = 13:00 Dhaka same day; at 02:00 Dhaka next
         // day that is Yesterday, while UTC still calls it Today
         // at 20:00.
-        assert_eq!(group_history(&entries, evening_utc, 6 * 3600)[0].label, "Yesterday");
+        assert_eq!(
+            group_history(&entries, evening_utc, 6 * 3600)[0].label,
+            "Yesterday"
+        );
         assert_eq!(group_history(&entries, evening_utc, 0)[0].label, "Today");
     }
 
@@ -327,10 +336,16 @@ mod tests {
             ]
         );
         assert_eq!(filter_bookmarks(&bookmarks, None, "").len(), 4);
-        assert_eq!(filter_bookmarks(&bookmarks, Some("Development"), "").len(), 2);
+        assert_eq!(
+            filter_bookmarks(&bookmarks, Some("Development"), "").len(),
+            2
+        );
         assert_eq!(filter_bookmarks(&bookmarks, Some(""), "").len(), 1);
         assert_eq!(filter_bookmarks(&bookmarks, None, "rust").len(), 1);
-        assert_eq!(filter_bookmarks(&bookmarks, Some("Design"), "rust").len(), 0);
+        assert_eq!(
+            filter_bookmarks(&bookmarks, Some("Design"), "rust").len(),
+            0
+        );
     }
 
     #[test]

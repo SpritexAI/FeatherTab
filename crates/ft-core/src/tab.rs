@@ -486,6 +486,30 @@ impl Tabs {
             .is_some_and(|index| self.may_sleep(index, policy))
     }
 
+    /// Whether "sleep this tab now" can work on `id`: like
+    /// [`Self::can_sleep`], but the active tab qualifies when
+    /// another tab exists for the shell to switch to first.
+    /// The only tab can never sleep — the window would have
+    /// nothing to show.
+    pub fn can_sleep_manually(&self, id: TabId, policy: SleepPolicy) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        if index == self.active {
+            if self.tabs.len() < 2 {
+                return false;
+            }
+            let tab = &self.tabs[index];
+            !tab.asleep
+                && !tab.loading
+                && !(policy.never_sleep_pinned && tab.pinned)
+                && !(policy.never_sleep_audio && tab.audible)
+                && !tab.is_internal_page()
+        } else {
+            self.may_sleep(index, policy)
+        }
+    }
+
     /// Tabs whose inactivity reached the policy timeout and may
     /// sleep now. Automatic sleep off (or a zero timeout, the
     /// testing override) means no candidates; manual sleep
@@ -542,11 +566,7 @@ impl Tabs {
     /// menu): every tab that may sleep under the policy's
     /// exemptions, regardless of the automatic switch/timeout.
     /// Returns the tabs actually put to sleep.
-    pub fn sleep_inactive_with_policy(
-        &mut self,
-        now_secs: u64,
-        policy: SleepPolicy,
-    ) -> Vec<TabId> {
+    pub fn sleep_inactive_with_policy(&mut self, now_secs: u64, policy: SleepPolicy) -> Vec<TabId> {
         self.note_activity(now_secs);
         let ids: Vec<TabId> = (0..self.tabs.len())
             .filter(|&index| self.may_sleep(index, policy))
@@ -1027,8 +1047,14 @@ mod tests {
     }
     #[test]
     fn internal_pages_parse_and_title() {
-        assert_eq!(InternalPage::from_url("about:settings"), Some(InternalPage::Settings));
-        assert_eq!(InternalPage::from_url("ABOUT:History"), Some(InternalPage::History));
+        assert_eq!(
+            InternalPage::from_url("about:settings"),
+            Some(InternalPage::Settings)
+        );
+        assert_eq!(
+            InternalPage::from_url("ABOUT:History"),
+            Some(InternalPage::History)
+        );
         assert_eq!(
             InternalPage::from_url("feathertab://bookmarks/"),
             Some(InternalPage::Bookmarks)
@@ -1079,10 +1105,18 @@ mod tests {
 
         // Defaults: pinned and audible are exempt, automatic on.
         let policy = SleepPolicy::new(90);
-        assert!(tabs.sleep_candidates_with_policy(100_000, policy).is_empty());
+        assert!(tabs
+            .sleep_candidates_with_policy(100_000, policy)
+            .is_empty());
         assert!(!tabs.can_sleep(all[0], policy));
         assert!(!tabs.can_sleep(all[1], policy));
         assert!(!tabs.can_sleep(all[2], policy), "active never sleeps");
+        assert!(
+            tabs.can_sleep_manually(all[2], policy),
+            "but sleep-now can switch away first"
+        );
+        let single = Tabs::new("https://example.com/");
+        assert!(!single.can_sleep_manually(single.active().id, policy));
 
         // Exemptions off: both may sleep, manually and
         // automatically.
@@ -1120,5 +1154,4 @@ mod tests {
         assert!(!tabs.can_sleep(settings, SleepPolicy::new(0)));
         assert!(tabs.sleep_inactive(100_000).is_empty());
     }
-
 }

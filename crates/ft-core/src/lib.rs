@@ -22,13 +22,13 @@ pub use memory::{format_memory, process_tree_rss_bytes};
 pub use new_tab::{
     display_host, format_relative_time, greeting_line, select_recent, select_shortcuts, Shortcut,
 };
+pub use pages::{
+    bookmark_folders, filter_bookmarks, filter_history, format_clock, group_history, origin_host,
+    permission_prompt_text, HistoryGroup, PermissionKind,
+};
 pub use storage::{
     default_db_path, is_recordable_url, keys as setting_keys, Bookmark, HistoryEntry, Settings,
     Store, StoreError, Suggestion, SuggestionSource,
-};
-pub use pages::{
-    bookmark_folders, filter_bookmarks, filter_history, format_clock, group_history,
-    origin_host, permission_prompt_text, HistoryGroup, PermissionKind,
 };
 pub use tab::{
     CloseOutcome, InternalPage, SleepPolicy, Tab, TabId, Tabs, BOOKMARKS_URL, HISTORY_URL,

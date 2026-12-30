@@ -439,13 +439,10 @@ impl Store {
         if title.is_empty() {
             return Ok(false);
         }
-        Ok(self
-            .conn
-            .execute(
-                "UPDATE bookmarks SET title = ?2 WHERE id = ?1",
-                params![id, title],
-            )?
-            > 0)
+        Ok(self.conn.execute(
+            "UPDATE bookmarks SET title = ?2 WHERE id = ?1",
+            params![id, title],
+        )? > 0)
     }
 
     /// All bookmarks, oldest first (bar order).
@@ -598,15 +595,17 @@ impl Store {
     /// parse; anything else (or absence) is the default, so a
     /// hand-edited profile can never break the chrome.
     fn bool_setting(&self, key: &str, default: bool) -> Result<bool> {
-        Ok(match self
-            .get_setting(key)?
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("true" | "1") => true,
-            Some("false" | "0") => false,
-            _ => default,
-        })
+        Ok(
+            match self
+                .get_setting(key)?
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("true" | "1") => true,
+                Some("false" | "0") => false,
+                _ => default,
+            },
+        )
     }
 
     fn set_bool_setting(&self, key: &str, value: bool) -> Result<()> {
@@ -985,7 +984,9 @@ mod tests {
         store
             .record_visit("https://github.com/rust-lang/rust", "Pull requests", 100)
             .unwrap();
-        store.record_visit("https://figma.com/", "Guide", 200).unwrap();
+        store
+            .record_visit("https://figma.com/", "Guide", 200)
+            .unwrap();
         assert_eq!(store.search_history("GITHUB", 10).unwrap().len(), 1);
         assert_eq!(store.search_history("guide", 10).unwrap().len(), 1);
         assert_eq!(store.search_history("", 10).unwrap().len(), 2);
@@ -1001,5 +1002,4 @@ mod tests {
         assert!(!store.rename_bookmark(999, "Ghost").unwrap());
         assert_eq!(store.bookmarks().unwrap()[0].title, "New name");
     }
-
 }
