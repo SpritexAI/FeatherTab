@@ -1,0 +1,6 @@
+[package]
+name = "ft-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FeatherTab core logic: tab state and address resolution. No UI, no CEF."

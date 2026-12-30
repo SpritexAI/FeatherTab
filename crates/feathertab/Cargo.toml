@@ -1,0 +1,19 @@
+[package]
+name = "feathertab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FeatherTab: many tabs, low RAM. A lightweight Rust browser shell on CEF."
+
+[[bin]]
+name = "feathertab"
+path = "src/main.rs"
+
+[dependencies]
+egui.workspace = true
+eframe.workspace = true
+raw-window-handle.workspace = true
+winit.workspace = true
+ft-core = { path = "../ft-core" }
+ft-engine = { path = "../ft-engine" }
+ft-ui = { path = "../ft-ui" }

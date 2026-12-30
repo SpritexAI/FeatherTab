@@ -1,0 +1,10 @@
+[package]
+name = "ft-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FeatherTab egui chrome: tab strip, address bar, navigation controls and theme."
+
+[dependencies]
+egui.workspace = true
+ft-core = { path = "../ft-core" }
