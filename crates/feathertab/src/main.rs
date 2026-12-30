@@ -1,19 +1,25 @@
 //! FeatherTab binary: the shell.
 //!
-//! One window, many tabs: dark egui chrome (`ft-ui`) over CEF
-//! pages rendered off-screen into a texture (`ft-engine`, one
-//! browser per tab), with tab state in `ft-core`. Inactive tabs
-//! are hidden from CEF so they stop painting, and after the
-//! configured inactivity (30 minutes by default) they sleep:
-//! their CEF browser is closed and only the saved URL/title
-//! remain, until a click wakes them and the browser is
-//! recreated at that URL. The toolbar RAM pill shows the real
-//! process-tree RSS and the asleep count. History, bookmarks
-//! and settings persist in a local SQLite profile (`ft-core`
-//! store); the New Tab page is a later step in REQUIREMENT.md.
-//! Until the New Tab page lands, a
-//! new tab is `about:blank` with an empty, focused address bar.
-//! Closing the last tab opens a fresh one; the window stays open.
+//! One window, many tabs: egui chrome (`ft-ui`, dark or light
+//! per the profile theme) over CEF pages rendered off-screen
+//! into a texture (`ft-engine`, one browser per tab), with tab
+//! state in `ft-core`. Inactive tabs are hidden from CEF so
+//! they stop painting, and after the configured inactivity
+//! (30 minutes by default) they sleep: their CEF browser is
+//! closed and only the saved URL/title remain, until a click
+//! wakes them and the browser is recreated at that URL. The
+//! toolbar RAM pill shows the real process-tree RSS and the
+//! asleep count. History, bookmarks and settings persist in a
+//! local SQLite profile (`ft-core` store).
+//!
+//! A new tab (Ctrl+T, `+`, closing the last tab, startup) is
+//! the native New Tab page (`about:newtab`): greeting, search
+//! on the configured engine, shortcuts from bookmarks and
+//! most-visited history, recent pages, and the Tab sleep card.
+//! It has no CEF browser — no renderer RAM — until it navigates
+//! somewhere real. Non-URL address-bar text searches too.
+//! Closing the last tab opens a fresh New Tab page; the window
+//! stays open.
 //!
 //! Shortcuts: Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab /
 //! Ctrl+Shift+Tab cycle, Ctrl+1…8 jump, Ctrl+9 last tab,
@@ -22,7 +28,11 @@
 //!
 //! Environment variables (testing and packaging hooks, not user
 //! settings):
-//! - `FEATHERTAB_START_URL` — first page (default example.com)
+//! - `FEATHERTAB_START_URL` — first page (default: New Tab page)
+//! - `FEATHERTAB_THEME` — `dark`/`light` override for this run
+//!   (the profile's `theme` setting is the stored choice)
+//! - `FEATHERTAB_SEARCH_ENGINE` — `google`/`duckduckgo`/`bing`
+//!   override for this run (stored choice: `search_engine`)
 //! - `FEATHERTAB_START_URLS` — comma-separated extra pages,
 //!   opened as background tabs at startup (testing hook)
 //! - `FEATHERTAB_SLEEP_AFTER_SECS` — tab-sleep timeout override
@@ -43,15 +53,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ft_core::{
-    default_db_path, process_tree_rss_bytes, Bookmark, Settings, Store, Suggestion, TabId, Tabs,
+    default_db_path, greeting_line, process_tree_rss_bytes, select_recent, select_shortcuts,
+    Bookmark, HistoryEntry, SearchEngine, Settings, Shortcut, Store, Suggestion, TabId, Tabs,
+    NEW_TAB_URL,
 };
 use ft_engine::{BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton};
-use ft_ui::{theme, Chrome, ChromeAction, ChromeData};
+use ft_ui::{theme, Chrome, ChromeAction, ChromeData, NewTab, NewTabAction, NewTabData};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-const START_URL: &str = "https://example.com/";
-/// A fresh tab until the New Tab page step replaces it.
-const NEW_TAB_URL: &str = "about:blank";
 
 struct Shell {
     engine: Engine,
@@ -62,9 +70,20 @@ struct Shell {
     /// Cached bookmarks for the bar, refreshed on toggle.
     bookmarks: Vec<Bookmark>,
     /// Loaded once at startup; the settings UI is a later step.
-    /// `search_engine` is stored but unused until the engine
-    /// choice is decided.
+    /// Theme and search engine are used now (toggle persists
+    /// the theme; the engine default is still an open decision,
+    /// so it stays a setting — see REQUIREMENT.md).
     settings: Settings,
+    /// Dark/light surfaces, from `settings.theme`.
+    palette: theme::Palette,
+    /// Engine for address-bar and New Tab searches.
+    search_engine: SearchEngine,
+    /// Shortcut tiles for the New Tab page, refreshed when
+    /// bookmarks or history change.
+    shortcuts: Vec<Shortcut>,
+    /// Recent pages for the Continue card, refreshed with
+    /// `shortcuts`.
+    recent: Vec<HistoryEntry>,
     /// Inactivity before an inactive tab sleeps, in seconds:
     /// `FEATHERTAB_SLEEP_AFTER_SECS` when set (testing), else
     /// the profile's `sleep_timeout_minutes` (default 30 min).
@@ -87,6 +106,7 @@ struct Shell {
     recorded_this_load: HashMap<TabId, bool>,
     tabs: Tabs,
     chrome: Chrome,
+    new_tab: NewTab,
     parent_xid: Option<u64>,
     frames: u32,
     last_size: Option<(i32, i32)>,
@@ -115,7 +135,6 @@ impl Shell {
         start_url: String,
         start_urls: Vec<String>,
     ) -> Self {
-        theme::apply(&cc.egui_ctx);
         let parent_xid = cc.winit_window().and_then(|window| {
             let handle = window.window_handle().ok()?;
             match handle.as_raw() {
@@ -127,7 +146,7 @@ impl Shell {
         let db_path = std::env::var_os("FEATHERTAB_DB")
             .map(PathBuf::from)
             .unwrap_or_else(default_db_path);
-        let (store, bookmarks, settings) = match Store::open(&db_path) {
+        let (store, bookmarks, mut settings) = match Store::open(&db_path) {
             Ok(store) => {
                 let bookmarks = store.bookmarks().unwrap_or_default();
                 let settings = store.settings().unwrap_or_default();
@@ -148,6 +167,33 @@ impl Shell {
                 );
                 (None, Vec::new(), Settings::default())
             }
+        };
+        // Testing overrides for this run only; the profile
+        // keeps the stored choice until the user toggles it.
+        if let Ok(theme_name) = std::env::var("FEATHERTAB_THEME") {
+            settings.theme = if theme_name.trim().eq_ignore_ascii_case("light") {
+                "light".to_owned()
+            } else {
+                "dark".to_owned()
+            };
+        }
+        if let Ok(engine_name) = std::env::var("FEATHERTAB_SEARCH_ENGINE") {
+            settings.search_engine = SearchEngine::from_setting_name(&engine_name)
+                .setting_name()
+                .to_owned();
+        }
+        let palette = theme::palette_for(&settings.theme);
+        theme::apply(&cc.egui_ctx, palette);
+        let search_engine = SearchEngine::from_setting_name(&settings.search_engine);
+        let (shortcuts, recent) = match &store {
+            Some(store) => {
+                let history = store.history(50).unwrap_or_default();
+                (
+                    select_shortcuts(&bookmarks, &history, 8),
+                    select_recent(&history, 3),
+                )
+            }
+            None => (Vec::new(), Vec::new()),
         };
         let sleep_after_secs = std::env::var("FEATHERTAB_SLEEP_AFTER_SECS")
             .ok()
@@ -170,11 +216,16 @@ impl Shell {
         for url in &start_urls {
             tabs.open_background(url.clone());
         }
+        let start_is_new_tab = start_url == NEW_TAB_URL;
         Self {
             engine,
             store,
             bookmarks,
             settings,
+            palette,
+            search_engine,
+            shortcuts,
+            recent,
             sleep_after_secs,
             started: std::time::Instant::now(),
             ram_bytes: None,
@@ -183,11 +234,12 @@ impl Shell {
             recorded_this_load: HashMap::new(),
             tabs,
             chrome: Chrome::new(&start_url),
+            new_tab: NewTab::new(),
             parent_xid,
             frames: 0,
             last_size: None,
             texture: None,
-            page_focused: true,
+            page_focused: !start_is_new_tab,
             page_buttons_down: [false; 3],
             browser_retry_at: HashMap::new(),
             last_paint: (0, 0),
@@ -208,8 +260,9 @@ impl Shell {
 
     /// The active tab just changed (switch, open, close): hide
     /// every other browser, show the new one, and point the
-    /// chrome at it. `focus_address` for fresh tabs, where the
-    /// user is about to type; otherwise the page gets the keys.
+    /// chrome at it. A New Tab page focuses its search box;
+    /// `focus_address` focuses the address bar; otherwise the
+    /// page gets the keys.
     fn after_active_changed(&mut self, ctx: &egui::Context, focus_address: bool) {
         let active_id = self.tabs.active().id;
         // Clicking (or cycling/closing onto) a sleeping tab
@@ -238,7 +291,12 @@ impl Shell {
         self.page_buttons_down = [false; 3];
         self.chrome
             .force_sync_address(&self.tabs.active().url.clone());
-        if focus_address {
+        if self.tabs.active().is_new_tab() {
+            self.chrome.surrender_address_focus(ctx);
+            self.new_tab.request_focus();
+            self.page_focused = false;
+            self.refresh_new_tab_data();
+        } else if focus_address {
             self.chrome.request_focus_address();
             self.page_focused = false;
         } else {
@@ -350,7 +408,9 @@ impl Shell {
     }
 
     fn drain_engine_events(&mut self, ctx: &egui::Context) {
-        for event in self.engine.poll_events() {
+        let events = self.engine.poll_events();
+        let had_events = !events.is_empty();
+        for event in events {
             let id = TabId(event.browser.0);
             let is_active = id == self.tabs.active().id;
             match event.kind {
@@ -457,7 +517,105 @@ impl Shell {
                 }
             }
         }
+        if had_events {
+            // History/titles may have changed; keep the New Tab
+            // page's shortcuts and Continue card current.
+            self.refresh_new_tab_data();
+        }
         self.chrome.sync_address(&self.tabs.active().url.clone());
+    }
+
+    /// Navigate the active tab. A New Tab page has no CEF
+    /// browser yet, so navigation points the tab model at the
+    /// target and `ensure_browsers` creates the browser there
+    /// this frame; an ordinary tab navigates in place. Going
+    /// to `about:newtab` closes the browser and shows the
+    /// native page again.
+    fn navigate_active(&mut self, ctx: &egui::Context, url: &str) {
+        let active_id = self.tabs.active().id;
+        if url == NEW_TAB_URL {
+            self.engine.close_browser(BrowserId(active_id.0));
+            self.browser_retry_at.remove(&active_id);
+            let tab = self.tabs.active_mut();
+            tab.url = NEW_TAB_URL.to_owned();
+            tab.title.clear();
+            tab.favicon_urls.clear();
+            tab.loading = false;
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
+            self.texture = None;
+            self.page_focused = false;
+            self.chrome.force_sync_address(NEW_TAB_URL);
+            self.chrome.surrender_address_focus(ctx);
+            self.new_tab.request_focus();
+            self.refresh_new_tab_data();
+            self.sync_window_title(ctx);
+            eprintln!("[feathertab] tab {} -> New Tab page", active_id.0);
+            return;
+        }
+        if self.tabs.active().asleep {
+            self.tabs.wake(active_id, self.now_secs());
+        }
+        if self.engine.has_browser(BrowserId(active_id.0)) && !self.tabs.active().is_new_tab() {
+            self.page_focused = true;
+            self.engine.navigate(BrowserId(active_id.0), url);
+            self.engine.set_focus(BrowserId(active_id.0), true);
+        } else {
+            let tab = self.tabs.active_mut();
+            tab.url = url.to_owned();
+            tab.title.clear();
+            tab.favicon_urls.clear();
+            tab.loading = true;
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
+            self.texture = None;
+            self.page_focused = true;
+            self.chrome.force_sync_address(url);
+            self.chrome.surrender_address_focus(ctx);
+            self.new_tab.surrender_focus(ctx);
+            self.sync_window_title(ctx);
+        }
+        eprintln!("[feathertab] tab {} navigate {url}", active_id.0);
+    }
+
+    /// Dark/light toggle: flip the setting, repaint in the new
+    /// palette, persist. The stored theme is respected on the
+    /// next launch.
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.settings.theme = if self.palette.dark {
+            "light".to_owned()
+        } else {
+            "dark".to_owned()
+        };
+        self.palette = theme::palette_for(&self.settings.theme);
+        theme::apply(ctx, self.palette);
+        if let Some(store) = &self.store {
+            if let Err(error) = store.set_theme(&self.settings.theme) {
+                eprintln!("[feathertab] theme save failed: {error}");
+            }
+        }
+        eprintln!("[feathertab] theme {}", self.settings.theme);
+    }
+
+    /// Reload shortcut/recent data for the New Tab page from
+    /// the profile. Called when history or bookmarks change
+    /// and when a New Tab page becomes active — not per frame.
+    fn refresh_new_tab_data(&mut self) {
+        if let Some(store) = &self.store {
+            let history = store.history(50).unwrap_or_default();
+            self.shortcuts = select_shortcuts(&self.bookmarks, &history, 8);
+            self.recent = select_recent(&history, 3);
+        }
+    }
+
+    fn run_new_tab_actions(&mut self, ctx: &egui::Context, actions: Vec<NewTabAction>) {
+        for action in actions {
+            match action {
+                NewTabAction::Navigate(url) => self.navigate_active(ctx, &url),
+                NewTabAction::ToggleTheme => self.toggle_theme(ctx),
+                NewTabAction::SleepInactive => self.sleep_inactive_now(),
+            }
+        }
     }
 
     fn run_chrome_actions(&mut self, ctx: &egui::Context, actions: Vec<ChromeAction>) {
@@ -468,11 +626,8 @@ impl Shell {
                 ChromeAction::Forward => self.engine.go_forward(active),
                 ChromeAction::Reload => self.engine.reload(active),
                 ChromeAction::Stop => self.engine.stop_load(active),
-                ChromeAction::Navigate(url) => {
-                    self.page_focused = true;
-                    self.engine.navigate(active, &url);
-                    self.engine.set_focus(active, true);
-                }
+                ChromeAction::Navigate(url) => self.navigate_active(ctx, &url),
+                ChromeAction::ToggleTheme => self.toggle_theme(ctx),
                 ChromeAction::NewTab => self.open_new_tab(ctx, NEW_TAB_URL, false),
                 ChromeAction::ActivateTab(id) => self.activate_tab(ctx, id),
                 ChromeAction::CloseTab(id) => self.close_tab(ctx, id),
@@ -493,6 +648,10 @@ impl Shell {
 
     /// Ctrl+D / star: toggle a bookmark for the active page.
     fn toggle_bookmark_current(&mut self) {
+        if self.tabs.active().is_new_tab() {
+            eprintln!("[feathertab] bookmark ignored: New Tab page");
+            return;
+        }
         let tab = self.tabs.active();
         let (url, title) = (tab.url.clone(), tab.display_title().to_owned());
         let Some(store) = &self.store else {
@@ -505,6 +664,7 @@ impl Shell {
             Err(error) => eprintln!("[feathertab] bookmark failed: {error}"),
         }
         self.bookmarks = store.bookmarks().unwrap_or_default();
+        self.refresh_new_tab_data();
     }
 
     fn current_bookmarked(&self) -> bool {
@@ -528,10 +688,11 @@ impl Shell {
     }
 
     /// Create browsers for tabs that do not have one yet (the
-    /// first tab, new tabs, popup tabs, the fresh replacement,
-    /// a just-woken tab at its saved URL). Sleeping tabs are
-    /// skipped — having no browser is the point. Waits for the
-    /// window to map first, like the core shell.
+    /// first tab, popup tabs, a just-woken tab at its saved
+    /// URL, a New Tab page that just navigated). Sleeping tabs
+    /// and New Tab pages are skipped — having no browser is
+    /// the point. Waits for the window to map first, like the
+    /// core shell.
     fn ensure_browsers(&mut self, size: (i32, i32)) {
         if self.frames <= 15 {
             return;
@@ -540,7 +701,9 @@ impl Shell {
         let pending: Vec<(TabId, String)> = self
             .tabs
             .iter()
-            .filter(|tab| !tab.asleep && !self.engine.has_browser(BrowserId(tab.id.0)))
+            .filter(|tab| {
+                !tab.asleep && !tab.is_new_tab() && !self.engine.has_browser(BrowserId(tab.id.0))
+            })
             .map(|tab| (tab.id, tab.url.clone()))
             .collect();
         for (id, url) in pending {
@@ -595,7 +758,7 @@ impl Shell {
             .and_then(|store| store.history_count().ok())
             .unwrap_or(0);
         let key = format!(
-            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} asleep={} ram_mb={} pinned={} search={} theme={} url={} title={}",
+            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} asleep={} ram_mb={} pinned={} search={} theme={} newtab={} shortcuts={} recent={} url={} title={}",
             self.tabs.len(),
             self.tabs.active_index(),
             active.loading,
@@ -608,6 +771,9 @@ impl Shell {
             active.pinned,
             self.settings.search_engine,
             self.settings.theme,
+            active.is_new_tab(),
+            self.shortcuts.len(),
+            self.recent.len(),
             active.url,
             active.display_title(),
         );
@@ -720,7 +886,11 @@ impl Shell {
                     self.chrome.request_focus_address();
                     self.page_focused = false;
                 }
-                Shortcut::Reload => self.engine.reload(self.active_browser()),
+                Shortcut::Reload => {
+                    if !self.tabs.active().is_new_tab() {
+                        self.engine.reload(self.active_browser());
+                    }
+                }
                 Shortcut::ToggleBookmark => self.toggle_bookmark_current(),
                 Shortcut::SleepInactive => self.sleep_inactive_now(),
             }
@@ -903,6 +1073,8 @@ impl eframe::App for Shell {
 
         let suggestions = self.current_suggestions();
         let data = ChromeData {
+            palette: self.palette,
+            search_engine: self.search_engine,
             bookmarks: &self.bookmarks,
             suggestions: &suggestions,
             current_bookmarked: self.current_bookmarked(),
@@ -927,8 +1099,36 @@ impl eframe::App for Shell {
             }
             self.last_size = Some(size);
         }
-        self.upload_frame(&ctx);
+        if !self.tabs.active().is_new_tab() {
+            self.upload_frame(&ctx);
+        }
         self.write_marker();
+
+        if self.tabs.active().is_new_tab() {
+            // Native page: no CEF texture, no input forwarding;
+            // the search box owns the keyboard.
+            let greeting = local_greeting_line();
+            let active_id = self.tabs.active().id;
+            let can_sleep_inactive = self.tabs.iter().any(|tab| {
+                tab.id != active_id && !tab.asleep && !tab.pinned && !tab.audible && !tab.loading
+            });
+            let data = NewTabData {
+                palette: self.palette,
+                search_engine: self.search_engine,
+                greeting_line: &greeting,
+                shortcuts: &self.shortcuts,
+                recent: &self.recent,
+                now_unix: unix_now(),
+                asleep_count: self.tabs.asleep_count(),
+                tab_count: self.tabs.len(),
+                ram_bytes: self.ram_bytes,
+                sleep_auto: self.sleep_after_secs > 0,
+                can_sleep_inactive,
+            };
+            let actions = self.new_tab.show(ui, rect, active_id, &data);
+            self.run_new_tab_actions(&ctx, actions);
+            return;
+        }
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
@@ -939,7 +1139,7 @@ impl eframe::App for Shell {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
-        } else if self.tabs.active().url != NEW_TAB_URL {
+        } else {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -958,6 +1158,47 @@ fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// The New Tab greeting line in local time. `localtime_r`
+/// reads the system timezone (the user's clock, not UTC);
+/// formatting and greeting boundaries live in `ft-core`.
+fn local_greeting_line() -> String {
+    let secs = unix_now();
+    // SAFETY: `tm` is a plain C struct; zeroed is a valid
+    // starting value and localtime_r fills it or returns null.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call; the
+    // reentrant variant writes only into our `tm`.
+    let result = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if !result.is_null() {
+        return greeting_line(
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+            tm.tm_wday as u32,
+            (tm.tm_mon + 1) as u32,
+            tm.tm_mday as u32,
+        );
+    }
+    // UTC fallback (localtime_r failing is not expected on
+    // Linux): civil-from-days after Howard Hinnant's algorithm.
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let weekday = (days + 4).rem_euclid(7) as u32; // 1970-01-01: Thursday
+    let z = days + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    greeting_line(
+        (day_secs / 3600) as u32,
+        ((day_secs % 3600) / 60) as u32,
+        weekday,
+        month,
+        day,
+    )
 }
 
 fn modifiers_of(ui: &egui::Ui) -> Modifiers {
@@ -1085,7 +1326,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::initialize(&engine_config())?;
     eprintln!("[feathertab] CEF initialized (windowless)");
 
-    let start_url = std::env::var("FEATHERTAB_START_URL").unwrap_or_else(|_| START_URL.to_owned());
+    let start_url =
+        std::env::var("FEATHERTAB_START_URL").unwrap_or_else(|_| NEW_TAB_URL.to_owned());
     let start_urls: Vec<String> = std::env::var("FEATHERTAB_START_URLS")
         .map(|value| {
             value

@@ -1,6 +1,7 @@
-//! Tab strip + toolbar, drawn to the dark design screen
-//! (`docs/design/screens/01-new-tab-dark.png`): ink surfaces, one
-//! teal accent, pill address bar.
+//! Tab strip + toolbar, drawn to the design screens
+//! (`docs/design/screens/01-new-tab-dark.png` and
+//! `02-new-tab-light.png`): one teal accent, pill address bar,
+//! in whichever palette the profile's theme selects.
 //!
 //! The strip shows every open tab: the active one on the raised
 //! surface with the teal underline, inactive ones muted. Tabs
@@ -9,16 +10,18 @@
 //! click closes too, and the `+` button opens a new tab.
 //! Sleeping tabs are dimmed with a moon mark (design 01);
 //! clicking one wakes it. The toolbar carries the RAM pill —
-//! real process-tree memory and the asleep count — and a pin
-//! toggle for the active tab (pinned tabs never sleep).
+//! real process-tree memory and the asleep count — a pin
+//! toggle for the active tab (pinned tabs never sleep) and the
+//! dark/light theme toggle. Non-URL address text searches on
+//! the configured engine.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use ft_core::{
-    format_memory, resolve_address_input, AddressAction, Bookmark, Suggestion, SuggestionSource,
-    Tab, TabId, Tabs,
+    format_memory, resolve_input, AddressAction, Bookmark, SearchEngine, Suggestion,
+    SuggestionSource, Tab, TabId, Tabs, NEW_TAB_URL,
 };
 
-use crate::theme;
+use crate::theme::{self, Palette};
 
 /// What the user asked the chrome to do. The shell executes these
 /// against the tab model and the engine.
@@ -37,12 +40,18 @@ pub enum ChromeAction {
     /// Pin button: pin / unpin the active tab. Pinned tabs
     /// never sleep.
     TogglePin,
+    /// Sun/moon button: switch dark/light theme (persisted).
+    ToggleTheme,
 }
 
 /// Profile data the chrome draws but does not own: the shell
 /// loads bookmarks from the store and computes suggestions for
 /// the text typed so far.
 pub struct ChromeData<'a> {
+    /// Dark or light surfaces for this frame.
+    pub palette: Palette,
+    /// Engine non-URL address text searches on.
+    pub search_engine: SearchEngine,
     pub bookmarks: &'a [Bookmark],
     pub suggestions: &'a [Suggestion],
     /// Whether the active tab's page is bookmarked (star state).
@@ -76,11 +85,11 @@ pub struct Chrome {
     address_rect: Option<Rect>,
 }
 
-/// What the address bar shows for a tab URL. A fresh tab is
-/// `about:blank` until the New Tab page lands; like every
-/// browser's new tab, its address bar starts empty.
+/// What the address bar shows for a tab URL. The New Tab page
+/// starts with an empty address bar, like every browser's new
+/// tab; `about:blank` is a real (blank) page and shows itself.
 fn address_display(url: &str) -> &str {
-    if url == "about:blank" {
+    if url == NEW_TAB_URL {
         ""
     } else {
         url
@@ -150,12 +159,12 @@ impl Chrome {
         data: &ChromeData<'_>,
     ) -> Vec<ChromeAction> {
         let mut actions = Vec::new();
-        self.show_tab_strip(ui, tabs, &mut actions);
+        self.show_tab_strip(ui, tabs, data.palette, &mut actions);
         self.show_toolbar(ui, tabs.active(), data, &mut actions);
         if !data.bookmarks.is_empty() {
-            self.show_bookmarks_bar(ui, data.bookmarks, &mut actions);
+            self.show_bookmarks_bar(ui, data.bookmarks, data.palette, &mut actions);
         }
-        self.show_suggestions(ui, data.suggestions, &mut actions);
+        self.show_suggestions(ui, data.suggestions, data.palette, &mut actions);
         actions
     }
 
@@ -163,10 +172,11 @@ impl Chrome {
         &mut self,
         ui: &mut egui::Ui,
         bookmarks: &[Bookmark],
+        palette: Palette,
         actions: &mut Vec<ChromeAction>,
     ) {
         let frame = egui::Frame::new()
-            .fill(theme::TOOLBAR_BG)
+            .fill(palette.toolbar_bg)
             .inner_margin(egui::Margin {
                 left: 10,
                 right: 10,
@@ -187,9 +197,9 @@ impl Chrome {
                         let button = egui::Button::new(
                             egui::RichText::new(truncate(label, 28))
                                 .font(theme::font_bookmark())
-                                .color(theme::TEXT),
+                                .color(palette.text),
                         )
-                        .fill(theme::ADDRESS_BG)
+                        .fill(palette.address_bg)
                         .corner_radius(CornerRadius::same(theme::RADIUS_BUTTON));
                         if ui.add(button).on_hover_text(&bookmark.url).clicked() {
                             actions.push(ChromeAction::Navigate(bookmark.url.clone()));
@@ -206,6 +216,7 @@ impl Chrome {
         &mut self,
         ui: &mut egui::Ui,
         suggestions: &[Suggestion],
+        palette: Palette,
         actions: &mut Vec<ChromeAction>,
     ) {
         if !self.address_focused
@@ -224,8 +235,8 @@ impl Chrome {
             .fixed_pos(Pos2::new(address_rect.min.x, address_rect.max.y + 6.0))
             .show(ui.ctx(), |ui| {
                 let frame = egui::Frame::new()
-                    .fill(theme::TAB_ACTIVE_BG)
-                    .stroke(Stroke::new(1.0, theme::SEPARATOR))
+                    .fill(palette.tab_active_bg)
+                    .stroke(Stroke::new(1.0, palette.separator))
                     .corner_radius(CornerRadius::same(theme::RADIUS_DROPDOWN))
                     .inner_margin(egui::Margin::same(6));
                 frame.show(ui, |ui| {
@@ -233,7 +244,7 @@ impl Chrome {
                     ui.vertical(|ui| {
                         for (index, suggestion) in suggestions.iter().enumerate() {
                             let selected = self.suggestion_selected == Some(index);
-                            if suggestion_row(ui, suggestion, selected) {
+                            if suggestion_row(ui, palette, suggestion, selected) {
                                 clicked = Some(suggestion.url.clone());
                             }
                         }
@@ -249,9 +260,15 @@ impl Chrome {
         }
     }
 
-    fn show_tab_strip(&mut self, ui: &mut egui::Ui, tabs: &Tabs, actions: &mut Vec<ChromeAction>) {
+    fn show_tab_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        tabs: &Tabs,
+        palette: Palette,
+        actions: &mut Vec<ChromeAction>,
+    ) {
         let frame = egui::Frame::new()
-            .fill(theme::TAB_STRIP_BG)
+            .fill(palette.tab_strip_bg)
             .inner_margin(egui::Margin {
                 left: 10,
                 right: 10,
@@ -274,9 +291,9 @@ impl Chrome {
                         .clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
                     let active_id = tabs.active().id;
                     for tab in tabs.iter() {
-                        draw_tab(ui, tab, tab.id == active_id, tab_width, actions);
+                        draw_tab(ui, palette, tab, tab.id == active_id, tab_width, actions);
                     }
-                    if icon_button(ui, Icon::Plus, true, "New tab (Ctrl+T)") {
+                    if icon_button(ui, palette, Icon::Plus, true, "New tab (Ctrl+T)") {
                         actions.push(ChromeAction::NewTab);
                     }
                     // Brand mark on the right, quiet. Window
@@ -285,7 +302,7 @@ impl Chrome {
                         ui.label(
                             egui::RichText::new("FeatherTab")
                                 .font(theme::font_hint())
-                                .color(theme::TEXT_MUTED),
+                                .color(palette.text_muted),
                         );
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                         ui.painter().circle_filled(rect.center(), 4.0, theme::TEAL);
@@ -301,9 +318,10 @@ impl Chrome {
         data: &ChromeData<'_>,
         actions: &mut Vec<ChromeAction>,
     ) {
+        let palette = data.palette;
         let height = theme::TOOLBAR_HEIGHT + if self.hint.is_some() { 20.0 } else { 0.0 };
         let frame = egui::Frame::new()
-            .fill(theme::TOOLBAR_BG)
+            .fill(palette.toolbar_bg)
             .inner_margin(egui::Margin {
                 left: 10,
                 right: 10,
@@ -315,30 +333,33 @@ impl Chrome {
             .frame(frame)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if icon_button(ui, Icon::Back, tab.can_go_back, "Back") {
+                    if icon_button(ui, palette, Icon::Back, tab.can_go_back, "Back") {
                         actions.push(ChromeAction::Back);
                     }
-                    if icon_button(ui, Icon::Forward, tab.can_go_forward, "Forward") {
+                    if icon_button(ui, palette, Icon::Forward, tab.can_go_forward, "Forward") {
                         actions.push(ChromeAction::Forward);
                     }
                     if tab.loading {
-                        if icon_button(ui, Icon::Stop, true, "Stop loading") {
+                        if icon_button(ui, palette, Icon::Stop, true, "Stop loading") {
                             actions.push(ChromeAction::Stop);
                         }
-                    } else if icon_button(ui, Icon::Reload, true, "Reload") {
+                    } else if icon_button(ui, palette, Icon::Reload, true, "Reload") {
                         actions.push(ChromeAction::Reload);
                     }
                     self.show_address_bar(ui, tab, data, actions);
-                    ram_pill(ui, data.ram_bytes, data.asleep_count);
-                    if pin_button(ui, tab.pinned) {
+                    ram_pill(ui, palette, data.ram_bytes, data.asleep_count);
+                    if pin_button(ui, palette, tab.pinned) {
                         actions.push(ChromeAction::TogglePin);
+                    }
+                    if theme_button(ui, palette) {
+                        actions.push(ChromeAction::ToggleTheme);
                     }
                 });
                 if let Some(hint) = &self.hint {
                     ui.label(
                         egui::RichText::new(hint)
                             .font(theme::font_hint())
-                            .color(theme::TEAL),
+                            .color(palette.accent_text),
                     );
                 }
                 if tab.loading {
@@ -361,14 +382,15 @@ impl Chrome {
             self.suggestion_selected = None;
             self.suggestions_dismissed = false;
         }
+        let palette = data.palette;
         let bg = if self.address_focused {
-            theme::ADDRESS_BG_FOCUSED
+            palette.address_bg_focused
         } else {
-            theme::ADDRESS_BG
+            palette.address_bg
         };
-        // Reserve room for the RAM pill and pin button that
-        // follow the address bar in the toolbar row.
-        let reserved = theme::RAM_PILL_WIDTH + theme::ICON_BUTTON_SIZE + 18.0;
+        // Reserve room for the RAM pill and the pin/theme
+        // buttons that follow the address bar in the toolbar row.
+        let reserved = theme::RAM_PILL_WIDTH + theme::ICON_BUTTON_SIZE * 2.0 + 24.0;
         let width = (ui.available_width() - reserved).max(120.0);
         let frame = egui::Frame::new()
             .fill(bg)
@@ -388,7 +410,7 @@ impl Chrome {
                     if secure {
                         theme::TEAL
                     } else {
-                        theme::TEXT_DISABLED
+                        palette.text_disabled
                     },
                 );
                 // Reserve room for the star at the right edge.
@@ -398,11 +420,11 @@ impl Chrome {
                         .id(self.address_id)
                         .frame(egui::Frame::NONE)
                         .font(theme::font_address())
-                        .text_color(theme::TEXT)
-                        .hint_text("Type a web address")
+                        .text_color(palette.text)
+                        .hint_text("Search or enter address")
                         .desired_width(text_width),
                 );
-                if star_button(ui, data.current_bookmarked) {
+                if star_button(ui, palette, data.current_bookmarked) {
                     actions.push(ChromeAction::ToggleBookmark);
                 }
                 if self.focus_address_requested {
@@ -459,18 +481,18 @@ impl Chrome {
                         self.suggestion_selected = None;
                         actions.push(ChromeAction::Navigate(url));
                     } else {
-                        match resolve_address_input(&self.address_text) {
+                        match resolve_input(&self.address_text, data.search_engine) {
                             AddressAction::Navigate(url) => {
                                 self.hint = None;
                                 self.address_text = url.clone();
                                 actions.push(ChromeAction::Navigate(url));
                             }
                             AddressAction::NotUrl => {
-                                // No search engine is decided yet, so
-                                // say so instead of guessing one.
+                                // A refused scheme (javascript:,
+                                // data:, …): sent nowhere.
                                 self.hint = Some(
-                                    "Search isn't set up yet — type a web address, \
-                                     like example.com"
+                                    "FeatherTab can't open that kind of link — \
+                                     try a web address or a search"
                                         .to_owned(),
                                 );
                             }
@@ -507,14 +529,14 @@ impl Chrome {
 /// Star toggle at the address bar's right edge: filled teal
 /// when the page is bookmarked, muted outline otherwise.
 /// Hand-drawn polygon, like the other chrome glyphs.
-fn star_button(ui: &mut egui::Ui, bookmarked: bool) -> bool {
+fn star_button(ui: &mut egui::Ui, palette: Palette, bookmarked: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     let painter = ui.painter_at(rect);
     if response.hovered() {
         painter.rect_filled(
             rect,
             CornerRadius::same(theme::RADIUS_BUTTON),
-            theme::HOVER_BG,
+            palette.hover_bg,
         );
     }
     let center = rect.center();
@@ -535,9 +557,9 @@ fn star_button(ui: &mut egui::Ui, bookmarked: bool) -> bool {
         }));
     } else {
         let color = if response.hovered() {
-            theme::TEXT
+            palette.text
         } else {
-            theme::TEXT_MUTED
+            palette.text_muted
         };
         points.push(points[0]);
         painter.add(egui::Shape::line(points, Stroke::new(1.4, color)));
@@ -555,7 +577,12 @@ fn star_button(ui: &mut egui::Ui, bookmarked: bool) -> bool {
 /// when clicked. Hovering does not steal keyboard selection;
 /// the highlight is keyboard state, the hover fill is pointer
 /// feedback, and either reads clearly on its own.
-fn suggestion_row(ui: &mut egui::Ui, suggestion: &Suggestion, selected: bool) -> bool {
+fn suggestion_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    suggestion: &Suggestion,
+    selected: bool,
+) -> bool {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(width, theme::SUGGESTION_ROW_HEIGHT),
@@ -572,7 +599,7 @@ fn suggestion_row(ui: &mut egui::Ui, suggestion: &Suggestion, selected: bool) ->
         painter.rect_filled(
             rect,
             CornerRadius::same(theme::RADIUS_BUTTON),
-            theme::HOVER_BG,
+            palette.hover_bg,
         );
     }
     let source = match suggestion.source {
@@ -584,7 +611,7 @@ fn suggestion_row(ui: &mut egui::Ui, suggestion: &Suggestion, selected: bool) ->
         Align2::LEFT_CENTER,
         source,
         theme::font_hint(),
-        theme::TEAL,
+        palette.accent_text,
     );
     let title = if suggestion.title.trim().is_empty() {
         suggestion.url.as_str()
@@ -602,14 +629,14 @@ fn suggestion_row(ui: &mut egui::Ui, suggestion: &Suggestion, selected: bool) ->
         Align2::LEFT_CENTER,
         title,
         theme::font_suggestion(),
-        theme::TEXT,
+        palette.text,
     );
     painter.text(
         Pos2::new(text_x, rect.min.y + 28.0),
         Align2::LEFT_CENTER,
         &suggestion.url,
         theme::font_hint(),
-        theme::TEXT_MUTED,
+        palette.text_muted,
     );
     response.clicked()
 }
@@ -630,6 +657,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 /// button and middle click close.
 fn draw_tab(
     ui: &mut egui::Ui,
+    palette: Palette,
     tab: &Tab,
     active: bool,
     width: f32,
@@ -658,7 +686,7 @@ fn draw_tab(
                 sw: 4,
                 se: 4,
             },
-            theme::TAB_ACTIVE_BG,
+            palette.tab_active_bg,
         );
         // Teal underline: the active tab marker from the design.
         let underline = Rect::from_min_max(
@@ -675,13 +703,13 @@ fn draw_tab(
                 sw: 4,
                 se: 4,
             },
-            theme::HOVER_BG,
+            palette.hover_bg,
         );
     }
 
     let icon_center = Pos2::new(rect.min.x + 20.0, rect.center().y);
     if tab.asleep {
-        draw_moon(&painter, icon_center);
+        draw_moon(&painter, palette, icon_center);
     } else if tab.loading {
         let spinner_rect = Rect::from_center_size(icon_center, Vec2::splat(16.0));
         ui.put(
@@ -689,7 +717,7 @@ fn draw_tab(
             egui::Spinner::new().size(14.0).color(theme::TEAL),
         );
     } else {
-        draw_favicon_placeholder(&painter, icon_center, tab, active);
+        draw_favicon_placeholder(&painter, palette, icon_center, tab, active);
     }
 
     if tab.pinned && !tab.asleep {
@@ -713,23 +741,23 @@ fn draw_tab(
             tab.display_title(),
             theme::font_tab(),
             if tab.asleep {
-                theme::TEXT_ASLEEP
+                palette.text_asleep
             } else if active {
-                theme::TEXT
+                palette.text
             } else {
-                theme::TEXT_MUTED
+                palette.text_muted
             },
         );
     }
 
     // Close ×, with a hover disc so the target reads clearly.
     if close_hovered {
-        painter.circle_filled(close_rect.center(), 9.0, theme::HOVER_BG);
+        painter.circle_filled(close_rect.center(), 9.0, palette.hover_bg);
     }
     let close_color = if close_hovered || active {
-        theme::TEXT
+        palette.text
     } else {
-        theme::TEXT_MUTED
+        palette.text_muted
     };
     let close_stroke = Stroke::new(1.5, close_color);
     let c = close_rect.center();
@@ -765,16 +793,16 @@ fn draw_tab(
 
 /// Crescent moon: the sleeping mark from the design. A muted
 /// disc with a tab-surface-coloured disc cut out of it.
-fn draw_moon(painter: &egui::Painter, center: Pos2) {
-    painter.circle_filled(center, 7.0, theme::TEXT_ASLEEP);
+fn draw_moon(painter: &egui::Painter, palette: Palette, center: Pos2) {
+    painter.circle_filled(center, 7.0, palette.text_asleep);
     // Cut-out in the strip colour; on hover the crescent still
     // reads clearly against the slightly lighter surface.
-    painter.circle_filled(center + Vec2::new(3.5, -2.5), 6.0, theme::TAB_STRIP_BG);
+    painter.circle_filled(center + Vec2::new(3.5, -2.5), 6.0, palette.tab_strip_bg);
 }
 
 /// The RAM pill (design 01/08): real process-tree memory and
 /// how many tabs are asleep, always visible in the toolbar.
-fn ram_pill(ui: &mut egui::Ui, ram_bytes: Option<u64>, asleep_count: usize) {
+fn ram_pill(ui: &mut egui::Ui, palette: Palette, ram_bytes: Option<u64>, asleep_count: usize) {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(theme::RAM_PILL_WIDTH, theme::RAM_PILL_HEIGHT),
         Sense::hover(),
@@ -783,7 +811,7 @@ fn ram_pill(ui: &mut egui::Ui, ram_bytes: Option<u64>, asleep_count: usize) {
     painter.rect_filled(
         rect,
         CornerRadius::same((theme::RAM_PILL_HEIGHT / 2.0) as u8),
-        theme::PILL_BG,
+        palette.pill_bg,
     );
     // Feather dot, then the numbers.
     painter.circle_filled(
@@ -800,7 +828,7 @@ fn ram_pill(ui: &mut egui::Ui, ram_bytes: Option<u64>, asleep_count: usize) {
         Align2::LEFT_CENTER,
         label,
         theme::font_pill(),
-        theme::TEAL,
+        palette.accent_text,
     );
     response.on_hover_text(
         "Memory used by FeatherTab and its page processes (RSS).          Sleeping tabs hold no renderer. Ctrl+Shift+S sleeps inactive tabs now.",
@@ -809,7 +837,7 @@ fn ram_pill(ui: &mut egui::Ui, ram_bytes: Option<u64>, asleep_count: usize) {
 
 /// Pin toggle for the active tab: filled teal pin when pinned,
 /// muted outline otherwise. Pinned tabs never sleep.
-fn pin_button(ui: &mut egui::Ui, pinned: bool) -> bool {
+fn pin_button(ui: &mut egui::Ui, palette: Palette, pinned: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON_SIZE), Sense::click());
     let painter = ui.painter_at(rect);
@@ -817,15 +845,15 @@ fn pin_button(ui: &mut egui::Ui, pinned: bool) -> bool {
         painter.rect_filled(
             rect,
             CornerRadius::same(theme::RADIUS_BUTTON),
-            theme::HOVER_BG,
+            palette.hover_bg,
         );
     }
     let color = if pinned {
         theme::TEAL
     } else if response.hovered() {
-        theme::TEXT
+        palette.text
     } else {
-        theme::TEXT_MUTED
+        palette.text_muted
     };
     let c = rect.center();
     // Pushpin, front view: round head, collar bar, needle.
@@ -852,10 +880,76 @@ fn pin_button(ui: &mut egui::Ui, pinned: bool) -> bool {
     clicked
 }
 
+/// Dark/light toggle: a sun in dark mode (click for light), a
+/// moon in light mode (click for dark). The choice persists in
+/// the profile's `theme` setting.
+fn theme_button(ui: &mut egui::Ui, palette: Palette) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON_SIZE), Sense::click());
+    let painter = ui.painter_at(rect);
+    if response.hovered() {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS_BUTTON),
+            palette.hover_bg,
+        );
+    }
+    let c = rect.center();
+    let color = if response.hovered() {
+        palette.text
+    } else {
+        palette.text_muted
+    };
+    if palette.dark {
+        // Sun: disc with eight rays.
+        painter.circle_stroke(c, 4.5, Stroke::new(1.8, color));
+        for i in 0..8 {
+            let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+            let dir = Vec2::new(angle.cos(), angle.sin());
+            painter.line_segment([c + dir * 7.0, c + dir * 9.5], Stroke::new(1.8, color));
+        }
+    } else {
+        // Moon: crescent cut from a disc, like the sleep mark.
+        painter.circle_filled(c, 7.5, color);
+        painter.circle_filled(c + Vec2::new(3.5, -2.5), 6.5, palette.toolbar_bg);
+    }
+    let clicked = response.clicked();
+    response.on_hover_text(if palette.dark {
+        "Switch to light theme"
+    } else {
+        "Switch to dark theme"
+    });
+    clicked
+}
+
 /// Rounded square in brand colors with the site's first letter,
 /// until real favicons are fetched. Dimmed on inactive tabs.
-fn draw_favicon_placeholder(painter: &egui::Painter, center: Pos2, tab: &Tab, active: bool) {
+fn draw_favicon_placeholder(
+    painter: &egui::Painter,
+    palette: Palette,
+    center: Pos2,
+    tab: &Tab,
+    active: bool,
+) {
     let rect = Rect::from_center_size(center, Vec2::splat(18.0));
+    if tab.is_new_tab() {
+        // The feather mark, simplified: teal tile, white quill.
+        painter.rect_filled(rect, CornerRadius::same(5), theme::TEAL);
+        let stroke = Stroke::new(1.6, Color32::WHITE);
+        painter.line_segment(
+            [center + Vec2::new(-4.5, 4.5), center + Vec2::new(4.5, -4.5)],
+            stroke,
+        );
+        painter.line_segment(
+            [center + Vec2::new(0.5, -4.5), center + Vec2::new(4.5, -4.5)],
+            stroke,
+        );
+        painter.line_segment(
+            [center + Vec2::new(4.5, -0.5), center + Vec2::new(4.5, -4.5)],
+            stroke,
+        );
+        return;
+    }
     painter.rect_filled(
         rect,
         CornerRadius::same(5),
@@ -874,10 +968,10 @@ fn draw_favicon_placeholder(painter: &egui::Painter, center: Pos2, tab: &Tab, ac
         Align2::CENTER_CENTER,
         letter.to_string(),
         FontId::proportional(11.0),
-        if active {
+        if active && palette.dark {
             Color32::WHITE
         } else {
-            theme::TEXT_MUTED
+            palette.text
         },
     );
 }
@@ -893,7 +987,13 @@ enum Icon {
 
 /// A 32px icon button with hand-drawn glyphs (no icon font yet).
 /// Returns true when clicked; disabled buttons never fire.
-fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, tooltip: &str) -> bool {
+fn icon_button(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    icon: Icon,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(theme::ICON_BUTTON_SIZE),
         if enabled {
@@ -907,13 +1007,13 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, tooltip: &str) -> b
         painter.rect_filled(
             rect,
             CornerRadius::same(theme::RADIUS_BUTTON),
-            theme::HOVER_BG,
+            palette.hover_bg,
         );
     }
     let color = if enabled {
-        theme::TEXT
+        palette.text
     } else {
-        theme::TEXT_DISABLED
+        palette.text_disabled
     };
     let stroke = Stroke::new(1.8, color);
     let c = rect.center();
