@@ -130,7 +130,10 @@ mod tests {
         // Kernel thread / zombie: no VmRSS line.
         assert_eq!(parse_status_rss_bytes("Name:\tkthreadd\n"), None);
         assert_eq!(parse_status_rss_bytes("VmRSS:\n"), None);
-        assert_eq!(parse_status_rss_bytes("VmRSS:\t18446744073709551615 kB\n"), None);
+        assert_eq!(
+            parse_status_rss_bytes("VmRSS:\t18446744073709551615 kB\n"),
+            None
+        );
     }
 
     #[test]

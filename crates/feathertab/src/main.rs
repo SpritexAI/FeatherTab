@@ -26,7 +26,8 @@
 //! - `FEATHERTAB_START_URLS` — comma-separated extra pages,
 //!   opened as background tabs at startup (testing hook)
 //! - `FEATHERTAB_SLEEP_AFTER_SECS` — tab-sleep timeout override
-//!   in seconds, for testing; the user setting is
+//!   in seconds, for testing (0 disables automatic sleep; manual
+//!   Ctrl+Shift+S still works); the user setting is
 //!   `sleep_timeout_minutes` in the profile (default 30)
 //! - `FEATHERTAB_CACHE` — CEF cache directory
 //! - `FEATHERTAB_DB` — profile database path (default:
@@ -151,11 +152,19 @@ impl Shell {
         let sleep_after_secs = std::env::var("FEATHERTAB_SLEEP_AFTER_SECS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
-            .filter(|secs| *secs > 0)
             .unwrap_or_else(|| u64::from(settings.sleep_timeout_minutes) * 60);
-        eprintln!(
-            "[feathertab] tab sleep after {sleep_after_secs}s inactive (Ctrl+Shift+S sleeps now)"
-        );
+        // A parsed 0 is preserved above: it disables automatic
+        // sleep (ft-core treats a zero timeout that way). Only
+        // an absent or unparseable override falls back.
+        if sleep_after_secs == 0 {
+            eprintln!(
+                "[feathertab] automatic tab sleep disabled (Ctrl+Shift+S still sleeps inactive tabs)"
+            );
+        } else {
+            eprintln!(
+                "[feathertab] tab sleep after {sleep_after_secs}s inactive (Ctrl+Shift+S sleeps now)"
+            );
+        }
         let mut tabs = Tabs::new(start_url.clone());
         tabs.note_activity(0);
         for url in &start_urls {
