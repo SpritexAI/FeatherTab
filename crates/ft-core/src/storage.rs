@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::address::SearchEngine;
+
 /// Current schema version, stored in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 1;
 
@@ -25,11 +27,11 @@ const SCHEMA_VERSION: i64 = 1;
 pub mod keys {
     /// Minutes of inactivity before a tab sleeps (Step 4 uses it).
     pub const SLEEP_TIMEOUT_MINUTES: &str = "sleep_timeout_minutes";
-    /// Default search engine name. Stored now, used later: the
-    /// engine choice itself is still pending (see
-    /// [`super::Settings::default`]).
+    /// Search engine name: "google" (default), "duckduckgo" or
+    /// "bing". The default itself is still an open decision;
+    /// see [`super::Settings::default`].
     pub const SEARCH_ENGINE: &str = "search_engine";
-    /// UI theme name ("dark" until the light theme lands).
+    /// UI theme name: "dark" (default) or "light".
     pub const THEME: &str = "theme";
 }
 
@@ -78,13 +80,12 @@ pub struct Settings {
     /// Minutes before an inactive tab sleeps. Default 30
     /// (REQUIREMENT.md).
     pub sleep_timeout_minutes: u32,
-    /// Search engine name. The design screens show Google, so
-    /// that is the stored default — but the choice is still
-    /// pending, so nothing searches with it yet: non-URL address
-    /// input keeps showing the "search isn't set up" hint until
-    /// the decision is made.
+    /// Search engine name ("google", "duckduckgo" or "bing").
+    /// The design screens show Google, so that is the default —
+    /// but the choice is still pending in REQUIREMENT.md, so it
+    /// stays a setting, never a hardcoded engine.
     pub search_engine: String,
-    /// "dark" (the only theme so far).
+    /// "dark" (default) or "light".
     pub theme: String,
 }
 
@@ -496,14 +497,24 @@ impl Store {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|minutes| *minutes > 0)
             .unwrap_or(defaults.sleep_timeout_minutes);
+        // Unknown engine/theme names fall back to the defaults
+        // rather than breaking search or the chrome.
         let search_engine = self
             .get_setting(keys::SEARCH_ENGINE)?
-            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                SearchEngine::from_setting_name(&v)
+                    .setting_name()
+                    .to_owned()
+            })
             .unwrap_or(defaults.search_engine);
-        let theme = self
+        let theme = match self
             .get_setting(keys::THEME)?
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(defaults.theme);
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("light") => "light".to_owned(),
+            _ => defaults.theme,
+        };
         Ok(Settings {
             sleep_timeout_minutes: sleep,
             search_engine,
@@ -515,12 +526,23 @@ impl Store {
         self.set_setting(keys::SLEEP_TIMEOUT_MINUTES, &minutes.to_string())
     }
 
+    /// Store a search engine by name, normalized; an unknown
+    /// name stores the default instead of a broken value.
     pub fn set_search_engine(&self, name: &str) -> Result<()> {
-        self.set_setting(keys::SEARCH_ENGINE, name)
+        self.set_setting(
+            keys::SEARCH_ENGINE,
+            SearchEngine::from_setting_name(name).setting_name(),
+        )
     }
 
+    /// Store a theme by name, normalized to "dark"/"light".
     pub fn set_theme(&self, name: &str) -> Result<()> {
-        self.set_setting(keys::THEME, name)
+        let theme = if name.trim().eq_ignore_ascii_case("light") {
+            "light"
+        } else {
+            "dark"
+        };
+        self.set_setting(keys::THEME, theme)
     }
 }
 
@@ -801,6 +823,17 @@ mod tests {
         assert_eq!(store.settings().unwrap().sleep_timeout_minutes, 30);
         store.set_setting(keys::SEARCH_ENGINE, "  ").unwrap();
         assert_eq!(store.settings().unwrap().search_engine, "google");
+        store.set_setting(keys::SEARCH_ENGINE, "altavista").unwrap();
+        assert_eq!(store.settings().unwrap().search_engine, "google");
+        store.set_setting(keys::SEARCH_ENGINE, "Bing").unwrap();
+        assert_eq!(store.settings().unwrap().search_engine, "bing");
+        store.set_setting(keys::THEME, "solarized").unwrap();
+        assert_eq!(store.settings().unwrap().theme, "dark");
+        // The typed setters normalize too.
+        store.set_search_engine("nonsense").unwrap();
+        assert_eq!(store.settings().unwrap().search_engine, "google");
+        store.set_theme(" Light ").unwrap();
+        assert_eq!(store.settings().unwrap().theme, "light");
     }
 
     #[test]

@@ -19,6 +19,13 @@
 //! or CEF. The shell owns the side effects — sleeping closes the
 //! tab's CEF browser, waking recreates it at the saved URL.
 
+/// The New Tab page's internal address. It is not a web page:
+/// the shell renders the native New Tab page for it and creates
+/// no CEF browser (no renderer, no RAM) until the tab navigates
+/// somewhere real. Distinct from `about:blank`, which stays a
+/// genuinely blank page when a site or the user asks for it.
+pub const NEW_TAB_URL: &str = "about:newtab";
+
 /// Stable identity for a tab within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TabId(pub u64);
@@ -75,11 +82,17 @@ impl Tab {
         }
     }
 
+    /// True while this tab shows the native New Tab page.
+    pub fn is_new_tab(&self) -> bool {
+        self.url == NEW_TAB_URL
+    }
+
     /// What the tab strip shows: the page title, falling back to the
     /// host, then to a neutral label. Never an empty tab.
     pub fn display_title(&self) -> &str {
-        // CEF reports the literal "about:blank" as a fresh tab's
-        // title; that is not a title worth showing.
+        // CEF reports the literal "about:blank" as a blank
+        // page's title; that is not a title worth showing. The
+        // New Tab page has no engine title at all.
         let title = self.title.trim();
         if !title.is_empty() && title != "about:blank" {
             return title;
@@ -497,6 +510,20 @@ mod tests {
         let blank_id = blank.active().id;
         blank.on_title_changed(blank_id, "about:blank".to_owned());
         assert_eq!(blank.active().display_title(), "New Tab");
+    }
+
+    #[test]
+    fn new_tab_url_is_a_new_tab_not_a_blank_page() {
+        let tabs = Tabs::new(NEW_TAB_URL);
+        assert!(tabs.active().is_new_tab());
+        assert_eq!(tabs.active().display_title(), "New Tab");
+        let blank = Tabs::new("about:blank");
+        assert!(!blank.active().is_new_tab());
+        // Closing the last tab can replace it with a New Tab page.
+        let mut single = Tabs::new("https://example.com/");
+        let outcome = single.close(0, NEW_TAB_URL).unwrap();
+        assert!(outcome.replacement_id.is_some());
+        assert!(single.active().is_new_tab());
     }
 
     #[test]

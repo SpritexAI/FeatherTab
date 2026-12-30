@@ -905,6 +905,7 @@ dependencies = [
  "ft-core",
  "ft-engine",
  "ft-ui",
+ "libc",
  "raw-window-handle",
  "winit",
 ]
