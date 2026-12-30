@@ -717,13 +717,23 @@ impl Engine {
 pub fn shutdown() {
     let browser = browser_slot().lock().unwrap().clone();
     if let Some(browser) = browser {
-        if let Some(host) = browser.host() {
-            eprintln!("[ft-engine] closing browser");
-            host.close_browser(1);
-        }
-        while !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
-            do_message_loop_work();
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        match browser.host() {
+            Some(host) => {
+                eprintln!("[ft-engine] closing browser");
+                host.close_browser(1);
+                while !BROWSER_CLOSED.load(std::sync::atomic::Ordering::SeqCst) {
+                    do_message_loop_work();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            None => {
+                // No host means there is nothing to ask to close
+                // and on_before_close will never fire; waiting
+                // would hang exit forever. Release the handle and
+                // proceed — this state should not occur for a
+                // created browser.
+                eprintln!("[ft-engine] browser has no host at shutdown");
+            }
         }
     }
     *browser_slot().lock().unwrap() = None;
