@@ -31,7 +31,7 @@ pub fn parse_status_rss_bytes(status: &str) -> Option<u64> {
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb * 1024);
+            return kb.checked_mul(1024);
         }
     }
     None
@@ -130,6 +130,7 @@ mod tests {
         // Kernel thread / zombie: no VmRSS line.
         assert_eq!(parse_status_rss_bytes("Name:\tkthreadd\n"), None);
         assert_eq!(parse_status_rss_bytes("VmRSS:\n"), None);
+        assert_eq!(parse_status_rss_bytes("VmRSS:\t18446744073709551615 kB\n"), None);
     }
 
     #[test]
