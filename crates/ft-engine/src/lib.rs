@@ -19,12 +19,16 @@
 //!   browsers are told they are hidden (`was_hidden`), which
 //!   stops them painting until they are shown again.
 //!
-//! Known costs carried over from the spike: every paint copies the
-//! full frame (CEF buffer → owned `Vec`, then BGRA→RGBA on
-//! [`Engine::take_frame`]) and dirty rects are ignored. Frame rate
-//! is capped at 30 fps. Sleeping tabs will not paint at all, which
-//! is where the RAM promise comes from; dirty-rect uploads are a
-//! later optimization, measured before it is claimed.
+//! Paint cost: CEF hands a full BGRA buffer plus dirty rects.
+//! Only the dirty region is converted (BGRA→RGBA) into a reused
+//! per-browser buffer, and [`Engine::take_frame`] hands the shell
+//! just the accumulated dirty sub-image for a partial texture
+//! upload. Frame rate is capped at 60 fps. The remaining big
+//! cost is the software readback itself; CEF shared-texture OSR
+//! (`on_accelerated_paint`, DMA-BUF on Linux) would remove it,
+//! but cef-rs's import path needs a wgpu device and this shell
+//! renders with glow — that migration is the documented next
+//! step, not silently claimed here.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -152,19 +156,77 @@ pub enum PermissionDecision {
     Dismiss,
 }
 
-/// One painted frame, RGBA, ready for texture upload.
+/// The changed region of one painted frame, RGBA, ready for a
+/// partial texture upload at (`x`, `y`) inside a
+/// `full_width` × `full_height` page texture. When `full` is
+/// set the region is the whole page (first paint, resize, tab
+/// re-shown) and the shell must (re)create the texture.
 #[derive(Debug, Clone)]
 pub struct PaintedFrame {
+    pub full_width: usize,
+    pub full_height: usize,
+    pub x: usize,
+    pub y: usize,
     pub width: usize,
     pub height: usize,
     /// `width * height * 4` bytes, RGBA, opaque.
     pub rgba: Vec<u8>,
+    pub full: bool,
     /// Monotonic paint counter for this browser; lets the shell
     /// skip re-uploads.
     pub paint_count: u64,
-    /// Pixels that are not pure white. Lets tests tell a painted
-    /// page from a blank buffer without reading pixels back.
+    /// Non-white pixels in the changed region. Lets tests tell a
+    /// painted page from a blank buffer without reading pixels
+    /// back; a full paint counts the whole page.
     pub non_white_pixels: usize,
+}
+
+/// Axis-aligned dirty region in page pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirtyRect {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+}
+
+impl DirtyRect {
+    fn union(self, other: DirtyRect) -> DirtyRect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        DirtyRect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    }
+
+    /// Clamp a CEF rect to the frame; `None` when it falls
+    /// entirely outside or is empty.
+    fn clamped(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        frame_w: usize,
+        frame_h: usize,
+    ) -> Option<DirtyRect> {
+        let x0 = x.max(0) as usize;
+        let y0 = y.max(0) as usize;
+        let x1 = (x.saturating_add(width)).max(0) as usize;
+        let y1 = (y.saturating_add(height)).max(0) as usize;
+        let x1 = x1.min(frame_w);
+        let y1 = y1.min(frame_h);
+        (x1 > x0 && y1 > y0).then(|| DirtyRect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,8 +288,13 @@ impl Modifiers {
 struct Shared {
     /// Current view size in physical pixels, read by `view_rect`.
     size: (i32, i32),
-    /// Latest painted frame: (width, height, BGRA bytes).
+    /// Latest full frame, RGBA, buffer reused across paints:
+    /// (width, height, bytes). Only dirty rows are rewritten.
     frame: Option<(usize, usize, Vec<u8>)>,
+    /// Region changed since the shell last took a frame.
+    pending_dirty: Option<DirtyRect>,
+    /// The next take must hand out the whole frame.
+    pending_full: bool,
     paint_count: u64,
     non_white_pixels: usize,
 }
@@ -447,13 +514,16 @@ wrap_app! {
                     Some(&CefString::from("ozone-platform")),
                     Some(&CefString::from("x11")),
                 );
+                // No forced software GL: `--use-angle=swiftshader`
+                // (the spike's Xvfb crutch) made every real GPU
+                // render on CPU — the v0.1.0 Mint lag. Let
+                // Chromium pick the platform ANGLE backend, and
+                // rasterize on the GPU where it can. Likewise no
+                // `disable-dev-shm-usage`: that container crutch
+                // forces shared memory through /tmp files.
                 command_line.append_switch(Some(&CefString::from(
-                    "disable-dev-shm-usage",
+                    "enable-gpu-rasterization",
                 )));
-                command_line.append_switch_with_value(
-                    Some(&CefString::from("use-angle")),
-                    Some(&CefString::from("swiftshader")),
-                );
                 if self.ignore_certificate_errors {
                     command_line.append_switch(Some(&CefString::from(
                         "ignore-certificate-errors",
@@ -655,7 +725,7 @@ wrap_render_handler! {
             &self,
             _browser: Option<&mut Browser>,
             type_: PaintElementType,
-            _dirty_rects: Option<&[Rect]>,
+            dirty_rects: Option<&[Rect]>,
             buffer: *const u8,
             width: i32,
             height: i32,
@@ -665,18 +735,76 @@ wrap_render_handler! {
             if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
                 return;
             }
-            let len = (width as usize) * (height as usize) * 4;
+            let (frame_w, frame_h) = (width as usize, height as usize);
+            let len = frame_w * frame_h * 4;
             // SAFETY: CEF guarantees `buffer` holds width*height*4
             // BGRA bytes for the duration of this callback.
             let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
-            let non_white = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|px| px[0] != 0xff || px[1] != 0xff || px[2] != 0xff)
-                .count();
+
             let mut shared = self.shared.lock().unwrap();
-            shared.frame = Some((width as usize, height as usize, bytes.to_vec()));
+            let size_changed = shared
+                .frame
+                .as_ref()
+                .is_none_or(|(w, h, _)| *w != frame_w || *h != frame_h);
+            if size_changed {
+                shared.frame = Some((frame_w, frame_h, vec![0u8; len]));
+                shared.pending_full = true;
+            }
+            // Dirty region: CEF's rects, or the whole frame when
+            // CEF reports none / the size just changed.
+            let mut dirty: Option<DirtyRect> = None;
+            if !size_changed {
+                if let Some(rects) = dirty_rects {
+                    for rect in rects {
+                        if let Some(clamped) = DirtyRect::clamped(
+                            rect.x, rect.y, rect.width, rect.height, frame_w, frame_h,
+                        ) {
+                            dirty = Some(dirty.map_or(clamped, |d| d.union(clamped)));
+                        }
+                    }
+                }
+            }
+            let dirty = dirty.unwrap_or(DirtyRect {
+                x: 0,
+                y: 0,
+                width: frame_w,
+                height: frame_h,
+            });
+            if dirty.width == frame_w && dirty.height == frame_h {
+                shared.pending_full = true;
+            }
+            // Convert only the dirty rows BGRA→RGBA into the
+            // reused frame buffer; count non-white there too
+            // (the old code scanned and copied the full frame
+            // three times per paint).
+            let mut non_white = 0usize;
+            if let Some((_, _, rgba)) = &mut shared.frame {
+                for row in 0..dirty.height {
+                    let y = dirty.y + row;
+                    let start = (y * frame_w + dirty.x) * 4;
+                    let src_row = &bytes[start..start + dirty.width * 4];
+                    let dst_row = &mut rgba[start..start + dirty.width * 4];
+                    for (s_px, d_px) in src_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        d_px[0] = s_px[2];
+                        d_px[1] = s_px[1];
+                        d_px[2] = s_px[0];
+                        d_px[3] = 0xff;
+                        if s_px[0] != 0xff || s_px[1] != 0xff || s_px[2] != 0xff {
+                            non_white += 1;
+                        }
+                    }
+                }
+            }
+            shared.pending_dirty = Some(
+                shared
+                    .pending_dirty
+                    .map_or(dirty, |pending| pending.union(dirty)),
+            );
             shared.paint_count += 1;
             shared.non_white_pixels = non_white;
         }
@@ -968,7 +1096,7 @@ impl Engine {
         let mut client = EngineClient::new(id, self.tx.clone(), shared, hidden);
         let url = CefString::from(url);
         let settings = BrowserSettings {
-            windowless_frame_rate: 30,
+            windowless_frame_rate: 60,
             // Opaque white background so paint buffers are not
             // transparent where the page does not paint.
             background_color: 0xffff_ffff,
@@ -1090,42 +1218,51 @@ impl Engine {
         self.rx.try_iter().collect()
     }
 
-    /// The newest painted frame of tab `id`, if one arrived since
-    /// the last call (or the tab was just shown again). Converts
-    /// BGRA (CEF) to RGBA (egui) here so the shell never touches
-    /// CEF pixel formats.
+    /// The changed region of tab `id`'s newest paint, if one
+    /// arrived since the last call (or the tab was just shown
+    /// again, which hands out the whole stored frame).
     pub fn take_frame(&mut self, id: BrowserId) -> Option<PaintedFrame> {
         let state = self.states.get_mut(&id)?;
-        let (width, height, bgra, paint_count, non_white_pixels) = {
-            let shared = state.shared.lock().unwrap();
-            if shared.paint_count == state.last_uploaded_paint && !state.force_frame {
-                return None;
-            }
-            match &shared.frame {
-                Some((w, h, bytes)) => (
-                    *w,
-                    *h,
-                    bytes.clone(),
-                    shared.paint_count,
-                    shared.non_white_pixels,
-                ),
-                None => return None,
-            }
-        };
-        let mut rgba = bgra;
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 0xff;
+        let mut shared = state.shared.lock().unwrap();
+        if shared.paint_count == state.last_uploaded_paint && !state.force_frame {
+            return None;
         }
-        state.last_uploaded_paint = paint_count;
+        let (full_width, full_height, rgba) = shared.frame.as_ref()?;
+        let (full_width, full_height) = (*full_width, *full_height);
+        let full = state.force_frame || shared.pending_full;
+        let region = if full {
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: full_width,
+                height: full_height,
+            }
+        } else {
+            shared.pending_dirty?
+        };
+        // Copy out only the changed sub-image.
+        let mut sub = Vec::with_capacity(region.width * region.height * 4);
+        for row in 0..region.height {
+            let start = ((region.y + row) * full_width + region.x) * 4;
+            sub.extend_from_slice(&rgba[start..start + region.width * 4]);
+        }
+        let frame = PaintedFrame {
+            full_width,
+            full_height,
+            x: region.x,
+            y: region.y,
+            width: region.width,
+            height: region.height,
+            rgba: sub,
+            full,
+            paint_count: shared.paint_count,
+            non_white_pixels: shared.non_white_pixels,
+        };
+        shared.pending_dirty = None;
+        shared.pending_full = false;
+        state.last_uploaded_paint = frame.paint_count;
         state.force_frame = false;
-        Some(PaintedFrame {
-            width,
-            height,
-            rgba,
-            paint_count,
-            non_white_pixels,
-        })
+        Some(frame)
     }
 
     /// Tell every browser the page area changed size (physical
@@ -1367,5 +1504,50 @@ mod tests {
             vec![PermissionKind::Other("a device permission".to_owned())]
         );
         assert!(prompt_permission_kinds(0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dirty_rect_tests {
+    use super::DirtyRect;
+
+    #[test]
+    fn dirty_union_covers_both_rects() {
+        let a = DirtyRect {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        let b = DirtyRect {
+            x: 100,
+            y: 5,
+            width: 10,
+            height: 10,
+        };
+        assert_eq!(
+            a.union(b),
+            DirtyRect {
+                x: 10,
+                y: 5,
+                width: 100,
+                height: 55
+            }
+        );
+    }
+
+    #[test]
+    fn dirty_clamps_to_frame() {
+        assert_eq!(
+            DirtyRect::clamped(-5, 90, 50, 50, 100, 100),
+            Some(DirtyRect {
+                x: 0,
+                y: 90,
+                width: 45,
+                height: 10
+            })
+        );
+        assert_eq!(DirtyRect::clamped(200, 0, 10, 10, 100, 100), None);
+        assert_eq!(DirtyRect::clamped(0, 0, 0, 10, 100, 100), None);
     }
 }

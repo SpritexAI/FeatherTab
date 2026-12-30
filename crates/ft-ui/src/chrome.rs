@@ -75,7 +75,7 @@ pub struct ChromeData<'a> {
     pub suggestions: &'a [Suggestion],
     /// Whether the active tab's page is bookmarked (star state).
     pub current_bookmarked: bool,
-    /// Process-tree RSS in bytes for the RAM pill, sampled by
+    /// Process-tree PSS in bytes for the RAM pill, sampled by
     /// the shell about once a second. `None` when `/proc` is
     /// unavailable: the pill then shows the asleep count only,
     /// never an invented number.
@@ -1207,7 +1207,7 @@ fn ram_pill(ui: &mut egui::Ui, palette: Palette, ram_bytes: Option<u64>, asleep_
         palette.accent_text,
     );
     response.on_hover_text(
-        "Memory used by FeatherTab and its page processes (RSS).          Sleeping tabs hold no renderer. Ctrl+Shift+S sleeps inactive tabs now.",
+        "Memory used by FeatherTab and its page processes (PSS — shared pages proportionally apportioned).          Sleeping tabs hold no renderer. Ctrl+Shift+S sleeps inactive tabs now.",
     );
 }
 

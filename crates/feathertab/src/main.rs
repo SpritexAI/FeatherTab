@@ -8,7 +8,7 @@
 //! (30 minutes by default) they sleep: their CEF browser is
 //! closed and only the saved URL/title remain, until a click
 //! wakes them and the browser is recreated at that URL. The
-//! toolbar RAM pill shows the real process-tree RSS and the
+//! toolbar RAM pill shows the real process-tree PSS and the
 //! asleep count. History, bookmarks and settings persist in a
 //! local SQLite profile (`ft-core` store).
 //!
@@ -64,9 +64,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use ft_core::{
-    default_db_path, greeting_line, permission_prompt_text, process_tree_rss_bytes, select_recent,
-    select_shortcuts, Bookmark, HistoryEntry, InternalPage, PermissionKind, SearchEngine, Settings,
-    Shortcut, SleepPolicy, Store, Suggestion, TabId, Tabs, NEW_TAB_URL,
+    default_db_path, greeting_line, permission_prompt_text, process_tree_memory_bytes,
+    select_recent, select_shortcuts, Bookmark, HistoryEntry, InternalPage, PermissionKind,
+    SearchEngine, Settings, Shortcut, SleepPolicy, Store, Suggestion, TabId, Tabs, NEW_TAB_URL,
 };
 use ft_engine::{
     BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton, PermissionDecision,
@@ -123,7 +123,7 @@ struct Shell {
     /// Monotonic start; tab-sleep clock seconds are elapsed
     /// time since here, immune to wall-clock changes.
     started: std::time::Instant,
-    /// Latest process-tree RSS sample for the RAM pill,
+    /// Latest process-tree PSS sample for the RAM pill,
     /// refreshed about once a second.
     ram_bytes: Option<u64>,
     last_ram_sample: Option<std::time::Instant>,
@@ -164,6 +164,12 @@ struct Shell {
     /// stale page can never show under another tab's title; the
     /// engine re-hands the newly shown tab's stored frame.
     texture: Option<egui::TextureHandle>,
+    /// Full page size the texture was created at; a partial
+    /// upload is only valid against this size.
+    texture_size: Option<(usize, usize)>,
+    /// When the last page paint arrived; drives the idle
+    /// repaint rate (fast while painting, slow when still).
+    last_paint_at: Option<std::time::Instant>,
     page_focused: bool,
     /// Buttons whose press was forwarded to the page. Their
     /// release must be forwarded too, wherever the pointer is,
@@ -308,6 +314,8 @@ impl Shell {
             frames: 0,
             last_size: None,
             texture: None,
+            texture_size: None,
+            last_paint_at: None,
             page_focused: !start_is_internal,
             page_buttons_down: [false; 3],
             browser_retry_at: HashMap::new(),
@@ -537,7 +545,7 @@ impl Shell {
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1));
         if due {
             self.last_ram_sample = Some(std::time::Instant::now());
-            self.ram_bytes = process_tree_rss_bytes(std::process::id());
+            self.ram_bytes = process_tree_memory_bytes(std::process::id());
         }
     }
 
@@ -1206,13 +1214,24 @@ impl Shell {
             return;
         };
         self.last_paint = (frame.paint_count, frame.non_white_pixels);
+        self.last_paint_at = Some(std::time::Instant::now());
         let image =
             egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+        let same_size = self.texture_size == Some((frame.full_width, frame.full_height));
         match &mut self.texture {
-            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-            None => {
+            // Partial upload: only the dirty region crosses to
+            // the GPU (a blinking cursor is kilobytes, not the
+            // full ~3 MB frame the old code uploaded at 30 fps).
+            Some(texture) if same_size && !frame.full => {
+                texture.set_partial([frame.x, frame.y], image, egui::TextureOptions::LINEAR);
+            }
+            Some(texture) if same_size => {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            }
+            _ => {
                 self.texture =
                     Some(ctx.load_texture("ft-page", image, egui::TextureOptions::LINEAR));
+                self.texture_size = Some((frame.full_width, frame.full_height));
             }
         }
     }
@@ -1577,8 +1596,23 @@ impl eframe::App for Shell {
         self.handle_shortcuts(&ctx);
         self.check_tab_sleep();
         self.sample_ram();
-        // CEF callbacks arrive on CEF threads; poll every frame.
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // CEF callbacks arrive on CEF threads, so the shell
+        // polls — but not at 60 fps forever: that kept a core
+        // busy on a still page. Fast while the page is loading,
+        // painting, or receiving input; slow (4 fps, still
+        // enough for the 1 s RAM sample and CEF timers) when
+        // idle. Input itself wakes egui immediately via winit.
+        let active = self.frames < 60
+            || self.tabs.active().loading
+            || self
+                .last_paint_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
+            || ctx.input(|i| !i.events.is_empty());
+        ctx.request_repaint_after(std::time::Duration::from_millis(if active {
+            16
+        } else {
+            250
+        }));
 
         if self.frames == 0 {
             self.sync_window_title(&ctx);

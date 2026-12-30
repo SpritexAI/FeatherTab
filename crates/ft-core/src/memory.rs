@@ -1,15 +1,15 @@
 //! Real memory measurement for the toolbar RAM pill: the
-//! resident set size (RSS) of this process and every descendant
-//! (CEF renderer/GPU/utility processes are children of the
-//! shell), read from `/proc`.
+//! proportional set size (PSS) of this process and every
+//! descendant (CEF renderer/GPU/utility processes are children
+//! of the shell), read from `/proc/<pid>/smaps_rollup`.
 //!
-//! Honesty notes: summing RSS counts pages shared between
-//! processes once per process, so the pill reads higher than
-//! the unique physical footprint (PSS would apportion shared
-//! pages; the requirement asks for RSS, and the number is
-//! labelled as measured, never as "saved"). Sleeping a tab
-//! closes its renderer, so the drop after sleep is real even
-//! if the absolute sum overcounts shared pages.
+//! Why PSS, not RSS: Chromium processes share many pages
+//! (libraries, shared memory). Summing RSS counted each shared
+//! page once per process — one Google tab read 2.2 GB on a real
+//! machine. PSS apportions shared pages between the processes
+//! sharing them, so the sum is the honest physical footprint.
+//! When `smaps_rollup` is unreadable for a process (old kernel,
+//! permissions), that process falls back to its RSS.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,11 +37,24 @@ pub fn parse_status_rss_bytes(status: &str) -> Option<u64> {
     None
 }
 
-/// Sum RSS over a process tree given (pid, ppid, rss_bytes)
+/// Parse `Pss:` from `/proc/<pid>/smaps_rollup` contents, in
+/// bytes. Note the exact prefix: `Pss_Anon:`/`Pss_File:` lines
+/// must not match.
+pub fn parse_smaps_pss_bytes(smaps: &str) -> Option<u64> {
+    for line in smaps.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Sum memory over a process tree given (pid, ppid, rss_bytes)
 /// rows. Pure, so the tree walk is testable without `/proc`.
 /// Rows for processes that vanished mid-scan are simply absent;
 /// a pid appearing twice is counted once.
-pub fn tree_rss_bytes(rows: &[(u32, u32, u64)], root_pid: u32) -> u64 {
+pub fn tree_memory_bytes(rows: &[(u32, u32, u64)], root_pid: u32) -> u64 {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut rss: HashMap<u32, u64> = HashMap::new();
     for &(pid, ppid, bytes) in rows {
@@ -63,11 +76,12 @@ pub fn tree_rss_bytes(rows: &[(u32, u32, u64)], root_pid: u32) -> u64 {
     total
 }
 
-/// RSS of `root_pid` and all its descendants, from `/proc`.
-/// `None` when `/proc` is unavailable (non-Linux) or the root
-/// process itself cannot be read — the pill then shows only
-/// the asleep count rather than a made-up number.
-pub fn process_tree_rss_bytes(root_pid: u32) -> Option<u64> {
+/// PSS of `root_pid` and all its descendants, from `/proc`
+/// (per-process RSS fallback when `smaps_rollup` is
+/// unreadable). `None` when `/proc` is unavailable (non-Linux)
+/// or the root process itself cannot be read — the pill then
+/// shows only the asleep count rather than a made-up number.
+pub fn process_tree_memory_bytes(root_pid: u32) -> Option<u64> {
     let mut rows = Vec::new();
     let mut root_seen = false;
     for entry in std::fs::read_dir("/proc").ok()? {
@@ -83,21 +97,26 @@ pub fn process_tree_rss_bytes(root_pid: u32) -> Option<u64> {
         let Some(ppid) = parse_stat_ppid(&stat) else {
             continue;
         };
-        let rss = std::fs::read_to_string(base.join("status"))
+        let bytes = std::fs::read_to_string(base.join("smaps_rollup"))
             .ok()
-            .and_then(|status| parse_status_rss_bytes(&status))
+            .and_then(|smaps| parse_smaps_pss_bytes(&smaps))
+            .or_else(|| {
+                std::fs::read_to_string(base.join("status"))
+                    .ok()
+                    .and_then(|status| parse_status_rss_bytes(&status))
+            })
             .unwrap_or(0);
         if pid == root_pid {
             root_seen = true;
         }
-        rows.push((pid, ppid, rss));
+        rows.push((pid, ppid, bytes));
     }
-    root_seen.then(|| tree_rss_bytes(&rows, root_pid))
+    root_seen.then(|| tree_memory_bytes(&rows, root_pid))
 }
 
 /// Pill label for a byte count: whole MB under a gigabyte,
 /// one decimal above it (`412 MB`, `1.2 GB`). Binary units,
-/// matching how the OS reports RSS.
+/// matching how the OS reports memory.
 pub fn format_memory(bytes: u64) -> String {
     const MB: u64 = 1024 * 1024;
     const GB: u64 = 1024 * MB;
@@ -149,12 +168,12 @@ mod tests {
             (99, 1, 10_000),
             (14, 77, 10_000),
         ];
-        assert_eq!(tree_rss_bytes(&rows, 10), 1000);
-        assert_eq!(tree_rss_bytes(&rows, 99), 10_000);
-        assert_eq!(tree_rss_bytes(&rows, 12345), 0);
+        assert_eq!(tree_memory_bytes(&rows, 10), 1000);
+        assert_eq!(tree_memory_bytes(&rows, 99), 10_000);
+        assert_eq!(tree_memory_bytes(&rows, 12345), 0);
         // Duplicate row for one pid counts once.
         let dup = [(10, 1, 100), (10, 1, 100), (11, 10, 50)];
-        assert_eq!(tree_rss_bytes(&dup, 10), 150);
+        assert_eq!(tree_memory_bytes(&dup, 10), 150);
     }
 
     #[test]
@@ -170,14 +189,22 @@ mod tests {
     }
 
     #[test]
-    fn own_process_tree_rss_is_readable_on_linux() {
+    fn smaps_pss_parses_without_matching_pss_anon() {
+        let smaps = "Rss:               90000 kB\nPss:               54321 kB\nPss_Anon:          40000 kB\n";
+        assert_eq!(parse_smaps_pss_bytes(smaps), Some(54321 * 1024));
+        assert_eq!(parse_smaps_pss_bytes("Pss_Anon: 1 kB\n"), None);
+        assert_eq!(parse_smaps_pss_bytes(""), None);
+    }
+
+    #[test]
+    fn own_process_tree_memory_is_readable_on_linux() {
         // The test runner itself: /proc exists on the CI/dev
         // Linux this targets. Skip rather than fail elsewhere.
         if !std::path::Path::new("/proc/self/stat").exists() {
             return;
         }
-        let rss = process_tree_rss_bytes(std::process::id()).expect("own tree readable");
-        assert!(rss > 0, "a running process has nonzero RSS");
-        assert_eq!(process_tree_rss_bytes(u32::MAX), None);
+        let bytes = process_tree_memory_bytes(std::process::id()).expect("own tree readable");
+        assert!(bytes > 0, "a running process has nonzero memory");
+        assert_eq!(process_tree_memory_bytes(u32::MAX), None);
     }
 }
