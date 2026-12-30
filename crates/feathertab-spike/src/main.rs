@@ -146,7 +146,9 @@ wrap_render_handler! {
             // BGRA bytes for the duration of this callback.
             let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
             let non_white = bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] != 0xff || px[1] != 0xff || px[2] != 0xff)
                 .count();
             let mut shared = self.shared.lock().unwrap();
@@ -300,7 +302,7 @@ impl SpikeUi {
         let parent_xid = cc.winit_window().and_then(|window| {
             let handle = window.window_handle().ok()?;
             match handle.as_raw() {
-                RawWindowHandle::Xlib(h) => Some(h.window as u64),
+                RawWindowHandle::Xlib(h) => Some(h.window),
                 RawWindowHandle::Xcb(h) => Some(h.window.get() as u64),
                 _ => None,
             }
@@ -398,7 +400,7 @@ impl SpikeUi {
         };
         // CEF gives BGRA; egui wants RGBA.
         let mut rgba = bgra;
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 0xff;
         }
