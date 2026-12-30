@@ -16,10 +16,11 @@
 //! the native New Tab page (`about:newtab`): greeting, search
 //! on the configured engine, shortcuts from bookmarks and
 //! most-visited history, recent pages, and the Tab sleep card.
-//! Settings (`about:settings`), History (`about:history`) and
-//! Bookmarks (`about:bookmarks`) are native pages too, reached
-//! from the hamburger menu, the tab context menu, or by typing
-//! the address. Native pages have no CEF browser — no renderer
+//! Settings (`about:settings`), History (`about:history`),
+//! Bookmarks (`about:bookmarks`) and Downloads
+//! (`about:downloads`) are native pages too, reached from the
+//! hamburger menu, the tab context menu, or by typing the
+//! address. Native pages have no CEF browser — no renderer
 //! RAM — until they navigate somewhere real. Non-URL
 //! address-bar text searches. Closing the last tab opens a
 //! fresh New Tab page; the window stays open.
@@ -30,12 +31,18 @@
 //! count, Enter/Shift+Enter, Esc). Camera, microphone,
 //! geolocation, notification and other permission requests
 //! prompt with Allow/Block; dismissing grants nothing.
+//! Downloads save to the XDG download directory
+//! (`~/Downloads` unless configured otherwise) with sanitized,
+//! collision-free names; the toolbar popover and the
+//! Downloads page show progress, cancel, open and
+//! show-in-folder, and the history persists in the profile.
 //!
 //! Shortcuts: Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab /
 //! Ctrl+Shift+Tab cycle, Ctrl+1…8 jump, Ctrl+9 last tab,
 //! Ctrl+L address bar, Ctrl+R / F5 reload, Ctrl+D bookmark,
-//! Ctrl+F find, Ctrl+H history, Ctrl+Shift+O bookmarks,
-//! Ctrl+Shift+S sleep inactive tabs now.
+//! Ctrl+F find, Ctrl+H history, Ctrl+J downloads,
+//! Ctrl+Shift+O bookmarks, Ctrl+Shift+S sleep inactive tabs
+//! now.
 //!
 //! Environment variables (testing and packaging hooks, not user
 //! settings):
@@ -53,6 +60,8 @@
 //! - `FEATHERTAB_CACHE` — CEF cache directory
 //! - `FEATHERTAB_DB` — profile database path (default:
 //!   `$XDG_DATA_HOME/feathertab/feathertab.db`)
+//! - `FEATHERTAB_DOWNLOAD_DIR` — download directory override
+//!   for this run (default: the XDG download directory)
 //! - `CEF_PATH` — CEF resources directory override
 //! - `FEATHERTAB_IGNORE_CERT_ERRORS=1` — test proxies only; never
 //!   a default, never for real browsing
@@ -64,18 +73,22 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use ft_core::{
-    default_db_path, greeting_line, permission_prompt_text, process_tree_rss_bytes, select_recent,
-    select_shortcuts, Bookmark, HistoryEntry, InternalPage, PermissionKind, SearchEngine, Settings,
-    Shortcut, SleepPolicy, Store, Suggestion, TabId, Tabs, NEW_TAB_URL,
+    collision_free_name, default_db_path, default_download_dir, greeting_line,
+    permission_prompt_text, process_tree_rss_bytes, sanitize_filename, select_recent,
+    select_shortcuts, Bookmark, DownloadRecord, DownloadStatus, HistoryEntry, InternalPage,
+    PermissionKind, SearchEngine, Settings, Shortcut, SleepPolicy, Store, Suggestion, TabId, Tabs,
+    NEW_TAB_URL,
 };
 use ft_engine::{
-    BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton, PermissionDecision,
+    BrowserId, DownloadRequest, DownloadState, DownloadUpdate, Engine, EngineConfig,
+    EngineEventKind, Modifiers, MouseButton, PermissionDecision,
     PermissionKind as EnginePermissionKind,
 };
 use ft_ui::{
     show_permission_prompt, theme, BookmarksAction, BookmarksData, BookmarksPage, Chrome,
-    ChromeAction, ChromeData, FindAction, FindBar, HistoryAction, HistoryData, HistoryPage, NewTab,
-    NewTabAction, NewTabData, PermissionAction, SettingsAction, SettingsData, SettingsPage,
+    ChromeAction, ChromeData, DownloadsAction, DownloadsData, DownloadsPage, FindAction, FindBar,
+    HistoryAction, HistoryData, HistoryPage, NewTab, NewTabAction, NewTabData, PermissionAction,
+    SettingsAction, SettingsData, SettingsPage,
 };
 
 /// Shown in the main menu and Settings → About.
@@ -151,6 +164,18 @@ struct Shell {
     settings_page: SettingsPage,
     history_page: HistoryPage,
     bookmarks_page: BookmarksPage,
+    downloads_page: DownloadsPage,
+    /// Download history, newest first, live rows included.
+    /// Loaded from the profile at startup (stale in-progress
+    /// rows corrected to interrupted) and kept current by
+    /// engine download events.
+    downloads: Vec<DownloadRecord>,
+    /// Record id -> engine download id, for cancelling the
+    /// downloads this session started.
+    download_engine_ids: HashMap<i64, u64>,
+    /// Where downloads land: the XDG download directory, or
+    /// the `FEATHERTAB_DOWNLOAD_DIR` testing override.
+    download_dir: PathBuf,
     /// History rows for the History page, refreshed on entry,
     /// on search, and after history changes.
     history_entries: Vec<HistoryEntry>,
@@ -277,6 +302,23 @@ impl Shell {
             .as_ref()
             .and_then(|store| store.history(500).ok())
             .unwrap_or_default();
+        // Downloads a previous session left in progress are
+        // interrupted: their CEF download died with it.
+        let downloads = match &store {
+            Some(store) => {
+                let _ = store.mark_stale_downloads_interrupted(unix_now());
+                store.downloads(200).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let download_dir = std::env::var_os("FEATHERTAB_DOWNLOAD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_download_dir);
+        eprintln!(
+            "[feathertab] downloads save to {} ({} in history)",
+            download_dir.display(),
+            downloads.len()
+        );
         Self {
             engine,
             store,
@@ -300,6 +342,10 @@ impl Shell {
             settings_page: SettingsPage::new(),
             history_page: HistoryPage::new(),
             bookmarks_page: BookmarksPage::new(),
+            downloads_page: DownloadsPage::new(),
+            downloads,
+            download_engine_ids: HashMap::new(),
+            download_dir,
             history_entries,
             history_query: String::new(),
             find_bar: FindBar::new(),
@@ -690,6 +736,12 @@ impl Shell {
                     self.permission_queue
                         .retain(|prompt| prompt.request_id != request_id);
                 }
+                EngineEventKind::DownloadRequested(request) => {
+                    self.start_download(request);
+                }
+                EngineEventKind::DownloadUpdated(update) => {
+                    self.apply_download_update(update);
+                }
             }
         }
         if had_events {
@@ -698,6 +750,284 @@ impl Shell {
             self.refresh_new_tab_data();
         }
         self.chrome.sync_address(&self.tabs.active().url.clone());
+    }
+
+    /// A download is about to start: choose its path in the
+    /// download directory (sanitized name, collision-free
+    /// against the directory and downloads already running),
+    /// record it in the profile, tell the engine to proceed,
+    /// and open the downloads popover so the user sees it.
+    fn start_download(&mut self, request: DownloadRequest) {
+        let dir = self.download_dir.clone();
+        let filename = sanitize_filename(&request.suggested_name, &request.url);
+        let active_paths: Vec<String> = self
+            .downloads
+            .iter()
+            .filter(|download| download.status.is_active())
+            .map(|download| download.path.clone())
+            .collect();
+        let filename = collision_free_name(&filename, |name| {
+            let path = dir.join(name);
+            path.exists() || active_paths.contains(&path.to_string_lossy().into_owned())
+        });
+        let path = dir.join(&filename);
+        let path_text = path.to_string_lossy().into_owned();
+
+        let mut status = DownloadStatus::InProgress;
+        let mut finished_at = None;
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            eprintln!(
+                "[feathertab] download directory {} unavailable ({error}); cancelling {}",
+                dir.display(),
+                request.url
+            );
+            self.engine.cancel_download(request.download_id);
+            status = DownloadStatus::Interrupted;
+            finished_at = Some(unix_now());
+        }
+
+        let id = match &self.store {
+            Some(store) => match store.add_download(
+                &request.url,
+                &filename,
+                &path_text,
+                request.total_bytes,
+                unix_now(),
+            ) {
+                Ok(id) => id,
+                Err(error) => {
+                    eprintln!("[feathertab] download history write failed: {error}");
+                    request.download_id as i64
+                }
+            },
+            // No profile: the engine id is the record id for
+            // this session; nothing persists.
+            None => request.download_id as i64,
+        };
+        if status != DownloadStatus::InProgress {
+            if let Some(store) = &self.store {
+                let _ = store.update_download(id, 0, request.total_bytes, status, finished_at);
+            }
+        }
+        self.downloads.insert(
+            0,
+            DownloadRecord {
+                id,
+                url: request.url.clone(),
+                filename: filename.clone(),
+                path: path_text,
+                total_bytes: request.total_bytes,
+                received_bytes: 0,
+                status,
+                started_at: unix_now(),
+                finished_at,
+            },
+        );
+        self.download_engine_ids.insert(id, request.download_id);
+        if status.is_active() {
+            if self.engine.continue_download(request.download_id, &path) {
+                eprintln!(
+                    "[feathertab] download started: {} -> {}",
+                    request.url,
+                    path.display()
+                );
+            } else {
+                eprintln!("[feathertab] download {} already gone", request.download_id);
+                self.finish_download_locally(id, DownloadStatus::Interrupted);
+            }
+        }
+        self.chrome.open_downloads();
+    }
+
+    /// Progress / final state from the engine. Updates the
+    /// row, persists on percent change and always at the end,
+    /// and drops the engine mapping once terminal.
+    fn apply_download_update(&mut self, update: DownloadUpdate) {
+        let record_id = self
+            .download_engine_ids
+            .iter()
+            .find(|(_, engine_id)| **engine_id == update.download_id)
+            .map(|(record_id, _)| *record_id);
+        let record_id = match record_id {
+            Some(id) => id,
+            None => {
+                // An update for a download we have no row for
+                // (its request was missed): record it from the
+                // update rather than dropping the progress.
+                let filename = sanitize_filename(&update.suggested_name, &update.url);
+                let path = if update.full_path.is_empty() {
+                    self.download_dir
+                        .join(&filename)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    update.full_path.clone()
+                };
+                let id = match &self.store {
+                    Some(store) => store
+                        .add_download(
+                            &update.url,
+                            &filename,
+                            &path,
+                            update.total_bytes,
+                            unix_now(),
+                        )
+                        .unwrap_or(update.download_id as i64),
+                    None => update.download_id as i64,
+                };
+                self.downloads.insert(
+                    0,
+                    DownloadRecord {
+                        id,
+                        url: update.url.clone(),
+                        filename,
+                        path,
+                        total_bytes: update.total_bytes,
+                        received_bytes: 0,
+                        status: DownloadStatus::InProgress,
+                        started_at: unix_now(),
+                        finished_at: None,
+                    },
+                );
+                self.download_engine_ids.insert(id, update.download_id);
+                id
+            }
+        };
+        let status = match update.state {
+            DownloadState::InProgress => DownloadStatus::InProgress,
+            DownloadState::Complete => DownloadStatus::Complete,
+            DownloadState::Cancelled => DownloadStatus::Cancelled,
+            DownloadState::Interrupted => DownloadStatus::Interrupted,
+        };
+        let terminal = status != DownloadStatus::InProgress;
+        let Some(record) = self
+            .downloads
+            .iter_mut()
+            .find(|download| download.id == record_id)
+        else {
+            return;
+        };
+        let old_percent = record.percent();
+        // Monotonic: CEF reports 0 received on the cancelled
+        // update, which must not erase the progress made.
+        record.received_bytes = record.received_bytes.max(update.received_bytes.max(0));
+        if update.total_bytes > 0 || record.total_bytes <= 0 {
+            record.total_bytes = update.total_bytes;
+        }
+        record.status = status;
+        if terminal && record.finished_at.is_none() {
+            record.finished_at = Some(unix_now());
+        }
+        let (received, total, finished_at, filename, path) = (
+            record.received_bytes,
+            record.total_bytes,
+            record.finished_at,
+            record.filename.clone(),
+            record.path.clone(),
+        );
+        let percent_changed = record.percent() != old_percent;
+        if terminal || percent_changed {
+            if let Some(store) = &self.store {
+                let _ = store.update_download(record_id, received, total, status, finished_at);
+            }
+        }
+        if terminal {
+            self.download_engine_ids.remove(&record_id);
+            eprintln!(
+                "[feathertab] download {}: {filename} ({path})",
+                status.as_str()
+            );
+        }
+    }
+
+    /// Mark a download finished without an engine update
+    /// (the engine had already dropped it).
+    fn finish_download_locally(&mut self, record_id: i64, status: DownloadStatus) {
+        self.download_engine_ids.remove(&record_id);
+        if let Some(record) = self
+            .downloads
+            .iter_mut()
+            .find(|download| download.id == record_id)
+        {
+            record.status = status;
+            record.finished_at = Some(unix_now());
+            let (received, total, finished_at) = (
+                record.received_bytes,
+                record.total_bytes,
+                record.finished_at,
+            );
+            if let Some(store) = &self.store {
+                let _ = store.update_download(record_id, received, total, status, finished_at);
+            }
+        }
+    }
+
+    /// Cancel / open / show / remove, from the popover and
+    /// the Downloads page alike.
+    fn cancel_download(&mut self, record_id: i64) {
+        match self.download_engine_ids.get(&record_id) {
+            Some(engine_id) => {
+                let engine_id = *engine_id;
+                if self.engine.cancel_download(engine_id) {
+                    eprintln!("[feathertab] cancelling download {record_id}");
+                } else {
+                    self.finish_download_locally(record_id, DownloadStatus::Cancelled);
+                }
+            }
+            None => self.finish_download_locally(record_id, DownloadStatus::Cancelled),
+        }
+    }
+
+    fn open_download(&self, record_id: i64) {
+        if let Some(record) = self.downloads.iter().find(|d| d.id == record_id) {
+            open_with_default_app(&record.path);
+        }
+    }
+
+    fn show_download_in_folder(&self, record_id: i64) {
+        if let Some(record) = self.downloads.iter().find(|d| d.id == record_id) {
+            let parent = std::path::Path::new(&record.path)
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.download_dir.to_string_lossy().into_owned());
+            open_with_default_app(&parent);
+        }
+    }
+
+    fn remove_download(&mut self, record_id: i64) {
+        // An active download is cancelled, not removed: its
+        // row is where the cancel lands.
+        if self
+            .downloads
+            .iter()
+            .any(|d| d.id == record_id && d.status.is_active())
+        {
+            return;
+        }
+        if let Some(store) = &self.store {
+            let _ = store.delete_download(record_id);
+        }
+        self.downloads.retain(|d| d.id != record_id);
+        self.download_engine_ids.remove(&record_id);
+    }
+
+    fn clear_finished_downloads(&mut self) {
+        if let Some(store) = &self.store {
+            let _ = store.clear_finished_downloads();
+        }
+        self.downloads.retain(|d| d.status.is_active());
+    }
+
+    fn run_downloads_actions(&mut self, actions: Vec<DownloadsAction>) {
+        for action in actions {
+            match action {
+                DownloadsAction::Cancel(id) => self.cancel_download(id),
+                DownloadsAction::Open(id) => self.open_download(id),
+                DownloadsAction::ShowInFolder(id) => self.show_download_in_folder(id),
+                DownloadsAction::Remove(id) => self.remove_download(id),
+                DownloadsAction::ClearFinished => self.clear_finished_downloads(),
+            }
+        }
     }
 
     /// Navigate the active tab. A native page has no CEF
@@ -1082,6 +1412,10 @@ impl Shell {
                 }
                 ChromeAction::TogglePinTab(id) => self.toggle_pin(id),
                 ChromeAction::SleepTab(id) => self.sleep_tab_now(ctx, id),
+                ChromeAction::CancelDownload(id) => self.cancel_download(id),
+                ChromeAction::OpenDownload(id) => self.open_download(id),
+                ChromeAction::ShowDownloadInFolder(id) => self.show_download_in_folder(id),
+                ChromeAction::RemoveDownload(id) => self.remove_download(id),
                 ChromeAction::CloseOtherTabs(keep) => {
                     let closed = self.tabs.close_others(keep);
                     for id in &closed {
@@ -1230,7 +1564,7 @@ impl Shell {
             .and_then(|store| store.history_count().ok())
             .unwrap_or(0);
         let key = format!(
-            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} asleep={} ram_mb={} pinned={} search={} theme={} newtab={} shortcuts={} recent={} internal={:?} sleep_enabled={} never_pinned={} never_audio={} ram_pill={} find_open={} permissions={} url={} title={}",
+            "tabs={} active={} loading={} painted={} bookmarks={} history={} sleep={} asleep={} ram_mb={} pinned={} search={} theme={} newtab={} shortcuts={} recent={} internal={:?} sleep_enabled={} never_pinned={} never_audio={} ram_pill={} find_open={} permissions={} downloads={} downloads_active={} downloads_complete={} downloads_open={} url={} title={}",
             self.tabs.len(),
             self.tabs.active_index(),
             active.loading,
@@ -1253,6 +1587,16 @@ impl Shell {
             self.settings.show_ram_pill,
             self.find_bar.open,
             self.permission_queue.len(),
+            self.downloads.len(),
+            self.downloads
+                .iter()
+                .filter(|d| d.status.is_active())
+                .count(),
+            self.downloads
+                .iter()
+                .filter(|d| d.status == DownloadStatus::Complete)
+                .count(),
+            self.chrome.downloads_open(),
             active.url,
             active.display_title(),
         );
@@ -1312,6 +1656,9 @@ impl Shell {
                         egui::Key::F if modifiers.ctrl => Some(Shortcut::Find),
                         egui::Key::H if modifiers.ctrl => {
                             Some(Shortcut::OpenInternal(InternalPage::History))
+                        }
+                        egui::Key::J if modifiers.ctrl => {
+                            Some(Shortcut::OpenInternal(InternalPage::Downloads))
                         }
                         egui::Key::O if modifiers.ctrl && modifiers.shift => {
                             Some(Shortcut::OpenInternal(InternalPage::Bookmarks))
@@ -1533,6 +1880,7 @@ impl Shell {
                             egui::Key::D
                                 | egui::Key::F
                                 | egui::Key::H
+                                | egui::Key::J
                                 | egui::Key::Comma
                                 | egui::Key::L
                                 | egui::Key::R
@@ -1610,6 +1958,7 @@ impl eframe::App for Shell {
             can_sleep_inactive: self.can_sleep_inactive(),
             sleepable: &sleepable,
             version: VERSION,
+            downloads: &self.downloads,
         };
         let actions = self.chrome.show(ui, &self.tabs, &data);
         self.run_chrome_actions(&ctx, actions);
@@ -1689,6 +2038,17 @@ impl eframe::App for Shell {
                 self.run_bookmarks_actions(&ctx, actions);
                 return;
             }
+            Some(InternalPage::Downloads) => {
+                let download_dir = self.download_dir.to_string_lossy().into_owned();
+                let data = DownloadsData {
+                    palette: self.palette,
+                    downloads: &self.downloads,
+                    download_dir: &download_dir,
+                };
+                let actions = self.downloads_page.show(ui, rect, &data);
+                self.run_downloads_actions(actions);
+                return;
+            }
             None => {}
         }
 
@@ -1726,6 +2086,20 @@ impl eframe::App for Shell {
             let actions = self.find_bar.show(ui, rect, self.palette);
             self.run_find_actions(actions);
         }
+    }
+}
+
+/// Open a file or folder with the desktop's default app
+/// (`xdg-open`). A missing file is logged, never invented:
+/// the history row can outlive the file.
+fn open_with_default_app(path: &str) {
+    if !std::path::Path::new(path).exists() {
+        eprintln!("[feathertab] cannot open {path}: no longer exists");
+        return;
+    }
+    match std::process::Command::new("xdg-open").arg(path).spawn() {
+        Ok(_) => eprintln!("[feathertab] opened {path}"),
+        Err(error) => eprintln!("[feathertab] xdg-open {path} failed: {error}"),
     }
 }
 

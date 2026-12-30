@@ -1,4 +1,5 @@
-//! Local persistence: history, bookmarks and settings in SQLite.
+//! Local persistence: history, bookmarks, settings and
+//! download history in SQLite.
 //!
 //! `rusqlite` with the `bundled` feature compiles SQLite from
 //! source, so the profile database needs no system SQLite library
@@ -18,9 +19,10 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::address::SearchEngine;
+use crate::downloads::{DownloadRecord, DownloadStatus};
 
 /// Current schema version, stored in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Setting keys. Values are stored as text; the typed accessors
 /// on [`Store`] parse them with defaults as fallback.
@@ -246,6 +248,29 @@ impl Store {
                      key TEXT PRIMARY KEY,
                      value TEXT NOT NULL
                  );",
+            )?;
+            tx.execute_batch("PRAGMA user_version = 1;")?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            // Step 7: download history. Rows are kept after
+            // the download finishes; the file itself lives in
+            // the download directory, never in the database.
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS downloads (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     url TEXT NOT NULL,
+                     filename TEXT NOT NULL,
+                     path TEXT NOT NULL,
+                     total_bytes INTEGER NOT NULL DEFAULT -1,
+                     received_bytes INTEGER NOT NULL DEFAULT 0,
+                     status TEXT NOT NULL DEFAULT 'in_progress',
+                     started_at INTEGER NOT NULL,
+                     finished_at INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_downloads_started_at
+                     ON downloads(started_at DESC);",
             )?;
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             tx.commit()?;
@@ -519,6 +544,108 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    // -- Downloads -----------------------------------------------
+
+    /// Record a download that just started. Returns its id;
+    /// progress and the final state land through
+    /// [`Self::update_download`].
+    pub fn add_download(
+        &self,
+        url: &str,
+        filename: &str,
+        path: &str,
+        total_bytes: i64,
+        started_at: i64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO downloads
+                 (url, filename, path, total_bytes, received_bytes,
+                  status, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 'in_progress', ?5, NULL)",
+            params![url, filename, path, total_bytes, started_at],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Progress / state update for one download. A finished
+    /// status stamps `finished_at` when the caller supplies
+    /// it; an in-progress update never clears a stamp.
+    pub fn update_download(
+        &self,
+        id: i64,
+        received_bytes: i64,
+        total_bytes: i64,
+        status: DownloadStatus,
+        finished_at: Option<i64>,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE downloads
+             SET received_bytes = ?2, total_bytes = ?3, status = ?4,
+                 finished_at = COALESCE(?5, finished_at)
+             WHERE id = ?1",
+            params![
+                id,
+                received_bytes,
+                total_bytes,
+                status.as_str(),
+                finished_at
+            ],
+        )? > 0)
+    }
+
+    /// Download history, newest first.
+    pub fn downloads(&self, limit: usize) -> Result<Vec<DownloadRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, filename, path, total_bytes, received_bytes,
+                    status, started_at, finished_at
+             FROM downloads ORDER BY started_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(DownloadRecord {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                filename: row.get(2)?,
+                path: row.get(3)?,
+                total_bytes: row.get(4)?,
+                received_bytes: row.get(5)?,
+                status: DownloadStatus::from_stored(&row.get::<_, String>(6)?),
+                started_at: row.get(7)?,
+                finished_at: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Remove one history row. The downloaded file is the
+    /// user's; removing the row never touches it.
+    pub fn delete_download(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM downloads WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    /// Clear finished download history (complete, cancelled,
+    /// interrupted). In-progress rows stay: their downloads
+    /// are still writing. Returns rows removed.
+    pub fn clear_finished_downloads(&self) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM downloads WHERE status != 'in_progress'", [])?)
+    }
+
+    /// At startup, downloads a previous session left marked
+    /// in progress are interrupted — their CEF download is
+    /// gone with that process. Returns rows corrected.
+    pub fn mark_stale_downloads_interrupted(&self, finished_at: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE downloads
+             SET status = 'interrupted', finished_at = ?1
+             WHERE status = 'in_progress'",
+            params![finished_at],
+        )?)
     }
 
     // -- Settings ------------------------------------------------
@@ -1001,5 +1128,109 @@ mod tests {
         assert!(!store.rename_bookmark(id, "   ").unwrap());
         assert!(!store.rename_bookmark(999, "Ghost").unwrap());
         assert_eq!(store.bookmarks().unwrap()[0].title, "New name");
+    }
+
+    #[test]
+    fn download_history_round_trip_and_clear() {
+        let store = store();
+        let first = store
+            .add_download(
+                "https://example.com/report.pdf",
+                "report.pdf",
+                "/home/user/Downloads/report.pdf",
+                4096,
+                100,
+            )
+            .unwrap();
+        let second = store
+            .add_download(
+                "https://example.com/photo.png",
+                "photo.png",
+                "/home/user/Downloads/photo.png",
+                -1,
+                200,
+            )
+            .unwrap();
+        assert_ne!(first, second);
+
+        // Progress, then completion with a finish stamp.
+        assert!(store
+            .update_download(first, 2048, 4096, DownloadStatus::InProgress, None)
+            .unwrap());
+        assert!(store
+            .update_download(first, 4096, 4096, DownloadStatus::Complete, Some(150))
+            .unwrap());
+        assert!(!store
+            .update_download(999, 0, 0, DownloadStatus::Complete, Some(1))
+            .unwrap());
+
+        // Newest first; fields survive the round trip.
+        let downloads = store.downloads(10).unwrap();
+        assert_eq!(downloads.len(), 2);
+        assert_eq!(downloads[0].id, second);
+        assert_eq!(downloads[0].status, DownloadStatus::InProgress);
+        assert_eq!(downloads[0].total_bytes, -1);
+        assert_eq!(downloads[1].status, DownloadStatus::Complete);
+        assert_eq!(downloads[1].received_bytes, 4096);
+        assert_eq!(downloads[1].finished_at, Some(150));
+        assert_eq!(downloads[1].percent(), Some(100));
+
+        // Clearing finished history keeps the active row.
+        assert_eq!(store.clear_finished_downloads().unwrap(), 1);
+        let downloads = store.downloads(10).unwrap();
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].id, second);
+
+        assert!(store.delete_download(second).unwrap());
+        assert!(!store.delete_download(second).unwrap());
+        assert!(store.downloads(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_in_progress_downloads_become_interrupted() {
+        let store = store();
+        let id = store
+            .add_download("https://example.com/a.zip", "a.zip", "/tmp/a.zip", 10, 100)
+            .unwrap();
+        store
+            .update_download(id, 4, 10, DownloadStatus::InProgress, None)
+            .unwrap();
+        assert_eq!(store.mark_stale_downloads_interrupted(500).unwrap(), 1);
+        // Idempotent: nothing in progress the second time.
+        assert_eq!(store.mark_stale_downloads_interrupted(600).unwrap(), 0);
+        let downloads = store.downloads(10).unwrap();
+        assert_eq!(downloads[0].status, DownloadStatus::Interrupted);
+        assert_eq!(downloads[0].finished_at, Some(500));
+        assert_eq!(downloads[0].received_bytes, 4);
+    }
+
+    #[test]
+    fn version_1_database_migrates_to_downloads() {
+        // A profile written before Step 7: v1 tables only.
+        let path = std::env::temp_dir().join(format!(
+            "feathertab-store-v1-test-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE history (
+                     url TEXT PRIMARY KEY,
+                     title TEXT NOT NULL DEFAULT '',
+                     visited_at INTEGER NOT NULL,
+                     visit_count INTEGER NOT NULL DEFAULT 1
+                 );
+                 INSERT INTO history VALUES ('https://example.com/', 'Example', 1, 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(store.history_count().unwrap(), 1, "old data kept");
+        assert!(store.downloads(10).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

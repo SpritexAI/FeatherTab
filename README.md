@@ -81,6 +81,11 @@ set in Inter.
       (`about:history`), Bookmarks (`about:bookmarks`), main and
       tab context menus, find bar (Ctrl+F), permission prompts
       (camera/mic/location/notifications, Block by default)
+- [x] Downloads — CEF download handler saving to the XDG
+      download directory with sanitized, collision-free names,
+      toolbar popover with progress and cancel, Downloads page
+      (`about:downloads`, Ctrl+J), open / show-in-folder, and
+      download history in the SQLite profile
 - [ ] Packaging — .deb, AppImage, CI releases
 
 The full plan, scope and reasoning are in
@@ -106,9 +111,10 @@ Early development. There is no release yet. The spike proved CEF
 off-screen rendering into an egui texture (see [SPIKE.md](SPIKE.md));
 on that sit the core shell, multi-tab (one CEF browser per tab),
 SQLite history/bookmarks/settings, tab sleep with a live RAM
-pill, the native New Tab page, and the Settings, History and
+pill, the native New Tab page, the Settings, History and
 Bookmarks screens with menus, find-in-page and permission
-prompts. Packaging is next. Star the repo to follow
+prompts, and downloads with a toolbar popover and history
+page. Packaging is next. Star the repo to follow
 along; issues and discussion are welcome, especially from people who
 also keep too many tabs open.
 

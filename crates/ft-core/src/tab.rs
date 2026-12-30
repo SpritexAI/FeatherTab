@@ -31,6 +31,8 @@ pub const SETTINGS_URL: &str = "about:settings";
 pub const HISTORY_URL: &str = "about:history";
 /// Native Bookmarks manager (design 11), rendered by the shell.
 pub const BOOKMARKS_URL: &str = "about:bookmarks";
+/// Native Downloads page, rendered by the shell.
+pub const DOWNLOADS_URL: &str = "about:downloads";
 
 /// A page FeatherTab renders itself instead of in CEF. Internal
 /// pages have no browser and no renderer RAM, like the New Tab
@@ -41,6 +43,7 @@ pub enum InternalPage {
     Settings,
     History,
     Bookmarks,
+    Downloads,
 }
 
 impl InternalPage {
@@ -58,6 +61,7 @@ impl InternalPage {
             "settings" => Some(Self::Settings),
             "history" => Some(Self::History),
             "bookmarks" => Some(Self::Bookmarks),
+            "downloads" => Some(Self::Downloads),
             _ => None,
         }
     }
@@ -69,6 +73,7 @@ impl InternalPage {
             Self::Settings => SETTINGS_URL,
             Self::History => HISTORY_URL,
             Self::Bookmarks => BOOKMARKS_URL,
+            Self::Downloads => DOWNLOADS_URL,
         }
     }
 
@@ -79,6 +84,7 @@ impl InternalPage {
             Self::Settings => "Settings",
             Self::History => "History",
             Self::Bookmarks => "Bookmarks",
+            Self::Downloads => "Downloads",
         }
     }
 }
@@ -178,7 +184,7 @@ impl Tab {
     }
 
     /// True for every native page (New Tab, Settings, History,
-    /// Bookmarks): no CEF browser exists for these tabs.
+    /// Bookmarks, Downloads): no CEF browser exists for these tabs.
     pub fn is_internal_page(&self) -> bool {
         self.internal_page().is_some()
     }
@@ -1066,6 +1072,7 @@ mod tests {
             InternalPage::Settings,
             InternalPage::History,
             InternalPage::Bookmarks,
+            InternalPage::Downloads,
         ] {
             assert_eq!(InternalPage::from_url(page.url()), Some(page));
             let tabs = Tabs::new(page.url());
