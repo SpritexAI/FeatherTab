@@ -33,6 +33,15 @@ pub mod keys {
     pub const SEARCH_ENGINE: &str = "search_engine";
     /// UI theme name: "dark" (default) or "light".
     pub const THEME: &str = "theme";
+    /// Automatic tab sleep master switch: "true" (default) or
+    /// "false". Manual sleep works either way.
+    pub const SLEEP_ENABLED: &str = "sleep_enabled";
+    /// "true" (default): pinned tabs never sleep.
+    pub const NEVER_SLEEP_PINNED: &str = "never_sleep_pinned";
+    /// "true" (default): tabs playing audio never sleep.
+    pub const NEVER_SLEEP_AUDIO: &str = "never_sleep_audio";
+    /// "true" (default): show the RAM pill in the toolbar.
+    pub const SHOW_RAM_PILL: &str = "show_ram_pill";
 }
 
 /// One visited page. `visited_at` is Unix seconds.
@@ -73,8 +82,9 @@ pub struct Suggestion {
     pub visit_count: i64,
 }
 
-/// Typed settings with defaults. The settings UI is a later step;
-/// this is the storage contract it will edit.
+/// Typed settings with defaults. The Settings page
+/// (`about:settings`) edits these; every change persists here
+/// and applies live in the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Minutes before an inactive tab sleeps. Default 30
@@ -87,6 +97,15 @@ pub struct Settings {
     pub search_engine: String,
     /// "dark" (default) or "light".
     pub theme: String,
+    /// Automatic tab sleep on (default) or off. Manual sleep
+    /// (menu, Ctrl+Shift+S) works either way.
+    pub sleep_enabled: bool,
+    /// Pinned tabs never sleep (default true).
+    pub never_sleep_pinned: bool,
+    /// Tabs playing audio never sleep (default true).
+    pub never_sleep_audio: bool,
+    /// Show the RAM pill in the toolbar (default true).
+    pub show_ram_pill: bool,
 }
 
 impl Default for Settings {
@@ -95,6 +114,10 @@ impl Default for Settings {
             sleep_timeout_minutes: 30,
             search_engine: "google".to_owned(),
             theme: "dark".to_owned(),
+            sleep_enabled: true,
+            never_sleep_pinned: true,
+            never_sleep_audio: true,
+            show_ram_pill: true,
         }
     }
 }
@@ -292,6 +315,32 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// History matching `query` in title or URL
+    /// (case-insensitive substring, LIKE wildcards literal),
+    /// most recent first. Empty query is [`Self::history`].
+    pub fn search_history(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return self.history(limit);
+        }
+        let pattern = format!("%{}%", escape_like(query));
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, visited_at, visit_count FROM history
+             WHERE lower(title) LIKE lower(?1) ESCAPE '\\'
+                OR lower(url) LIKE lower(?1) ESCAPE '\\'
+             ORDER BY visited_at DESC, visit_count DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
+            Ok(HistoryEntry {
+                url: row.get(0)?,
+                title: row.get(1)?,
+                visited_at: row.get(2)?,
+                visit_count: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn history_count(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -379,6 +428,23 @@ impl Store {
         Ok(self
             .conn
             .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?
+            > 0)
+    }
+
+    /// Rename a bookmark (bookmarks manager). Empty titles are
+    /// refused: a nameless row would be unfindable. Returns
+    /// false for an unknown id or an empty title.
+    pub fn rename_bookmark(&self, id: i64, title: &str) -> Result<bool> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .conn
+            .execute(
+                "UPDATE bookmarks SET title = ?2 WHERE id = ?1",
+                params![id, title],
+            )?
             > 0)
     }
 
@@ -519,7 +585,48 @@ impl Store {
             sleep_timeout_minutes: sleep,
             search_engine,
             theme,
+            sleep_enabled: self.bool_setting(keys::SLEEP_ENABLED, defaults.sleep_enabled)?,
+            never_sleep_pinned: self
+                .bool_setting(keys::NEVER_SLEEP_PINNED, defaults.never_sleep_pinned)?,
+            never_sleep_audio: self
+                .bool_setting(keys::NEVER_SLEEP_AUDIO, defaults.never_sleep_audio)?,
+            show_ram_pill: self.bool_setting(keys::SHOW_RAM_PILL, defaults.show_ram_pill)?,
         })
+    }
+
+    /// A stored boolean setting. "true"/"1" and "false"/"0"
+    /// parse; anything else (or absence) is the default, so a
+    /// hand-edited profile can never break the chrome.
+    fn bool_setting(&self, key: &str, default: bool) -> Result<bool> {
+        Ok(match self
+            .get_setting(key)?
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            _ => default,
+        })
+    }
+
+    fn set_bool_setting(&self, key: &str, value: bool) -> Result<()> {
+        self.set_setting(key, if value { "true" } else { "false" })
+    }
+
+    pub fn set_sleep_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_bool_setting(keys::SLEEP_ENABLED, enabled)
+    }
+
+    pub fn set_never_sleep_pinned(&self, never: bool) -> Result<()> {
+        self.set_bool_setting(keys::NEVER_SLEEP_PINNED, never)
+    }
+
+    pub fn set_never_sleep_audio(&self, never: bool) -> Result<()> {
+        self.set_bool_setting(keys::NEVER_SLEEP_AUDIO, never)
+    }
+
+    pub fn set_show_ram_pill(&self, show: bool) -> Result<()> {
+        self.set_bool_setting(keys::SHOW_RAM_PILL, show)
     }
 
     pub fn set_sleep_timeout_minutes(&self, minutes: u32) -> Result<()> {
@@ -844,4 +951,55 @@ mod tests {
         assert!(!is_recordable_url("file:///tmp/fixture.html"));
         assert!(!is_recordable_url("https://"));
     }
+    #[test]
+    fn screen_settings_round_trip_with_fallback() {
+        let store = store();
+        let defaults = store.settings().unwrap();
+        assert!(defaults.sleep_enabled);
+        assert!(defaults.never_sleep_pinned);
+        assert!(defaults.never_sleep_audio);
+        assert!(defaults.show_ram_pill);
+
+        store.set_sleep_enabled(false).unwrap();
+        store.set_never_sleep_pinned(false).unwrap();
+        store.set_never_sleep_audio(false).unwrap();
+        store.set_show_ram_pill(false).unwrap();
+        let settings = store.settings().unwrap();
+        assert!(!settings.sleep_enabled);
+        assert!(!settings.never_sleep_pinned);
+        assert!(!settings.never_sleep_audio);
+        assert!(!settings.show_ram_pill);
+
+        // Garbage falls back to the default, never breaks.
+        store.set_setting(keys::SLEEP_ENABLED, "maybe").unwrap();
+        assert!(store.settings().unwrap().sleep_enabled);
+        store.set_setting(keys::SHOW_RAM_PILL, "0").unwrap();
+        assert!(!store.settings().unwrap().show_ram_pill);
+        store.set_setting(keys::SHOW_RAM_PILL, "1").unwrap();
+        assert!(store.settings().unwrap().show_ram_pill);
+    }
+
+    #[test]
+    fn history_search_and_bookmark_rename() {
+        let store = store();
+        store
+            .record_visit("https://github.com/rust-lang/rust", "Pull requests", 100)
+            .unwrap();
+        store.record_visit("https://figma.com/", "Guide", 200).unwrap();
+        assert_eq!(store.search_history("GITHUB", 10).unwrap().len(), 1);
+        assert_eq!(store.search_history("guide", 10).unwrap().len(), 1);
+        assert_eq!(store.search_history("", 10).unwrap().len(), 2);
+        assert!(store.search_history("zzz", 10).unwrap().is_empty());
+
+        let id = store
+            .add_bookmark("https://example.com/", "Old", "", 1)
+            .unwrap()
+            .unwrap();
+        assert!(store.rename_bookmark(id, "  New name  ").unwrap());
+        assert_eq!(store.bookmarks().unwrap()[0].title, "New name");
+        assert!(!store.rename_bookmark(id, "   ").unwrap());
+        assert!(!store.rename_bookmark(999, "Ghost").unwrap());
+        assert_eq!(store.bookmarks().unwrap()[0].title, "New name");
+    }
+
 }
