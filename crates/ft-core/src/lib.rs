@@ -6,12 +6,14 @@
 //! model (open / close / switch invariants), tab-sleep
 //! decisions, process-tree memory measurement, address-bar
 //! input resolution and search, New Tab page selection logic,
-//! and the SQLite profile store (history,
-//! bookmarks, settings).
+//! the SQLite profile store (history, bookmarks, settings),
+//! and the native-screen logic (history grouping, bookmark
+//! folders, permission prompt wording).
 
 mod address;
 mod memory;
 mod new_tab;
+mod pages;
 mod storage;
 mod tab;
 
@@ -20,8 +22,15 @@ pub use memory::{format_memory, process_tree_rss_bytes};
 pub use new_tab::{
     display_host, format_relative_time, greeting_line, select_recent, select_shortcuts, Shortcut,
 };
+pub use pages::{
+    bookmark_folders, filter_bookmarks, filter_history, format_clock, group_history, origin_host,
+    permission_prompt_text, HistoryGroup, PermissionKind,
+};
 pub use storage::{
     default_db_path, is_recordable_url, keys as setting_keys, Bookmark, HistoryEntry, Settings,
     Store, StoreError, Suggestion, SuggestionSource,
 };
-pub use tab::{CloseOutcome, Tab, TabId, Tabs, NEW_TAB_URL};
+pub use tab::{
+    CloseOutcome, InternalPage, SleepPolicy, Tab, TabId, Tabs, BOOKMARKS_URL, HISTORY_URL,
+    NEW_TAB_URL, SETTINGS_URL,
+};

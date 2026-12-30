@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use cef::*;
@@ -95,6 +96,60 @@ pub enum EngineEventKind {
         url: String,
         background: bool,
     },
+    /// Find-in-page progress for this browser: `count` total
+    /// matches, `active` the 1-based ordinal of the highlighted
+    /// match (0 when none). CEF may report several updates for
+    /// one search; the last one is final.
+    FindResult {
+        count: i32,
+        active: i32,
+        final_update: bool,
+    },
+    /// The page asked for a device/site permission. Nothing is
+    /// granted until the shell answers with
+    /// [`Engine::respond_permission`]; ignoring the request
+    /// grants nothing.
+    PermissionRequested(PermissionRequest),
+    /// CEF dismissed a permission prompt itself (navigation,
+    /// browser closure, …): the shell drops its prompt UI.
+    /// The request is already resolved as not granted.
+    PermissionDismissed {
+        request_id: u64,
+    },
+}
+
+/// A permission a page asked for, mapped from CEF's permission
+/// bits. Unnamed permissions arrive as `Other` with a human
+/// label and are still prompted for — never silently granted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionKind {
+    Camera,
+    Microphone,
+    Geolocation,
+    Notifications,
+    Other(String),
+}
+
+/// One pending permission request from one browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    /// Engine-wide id; answer with
+    /// [`Engine::respond_permission`].
+    pub request_id: u64,
+    /// Requesting origin, e.g. `https://meet.google.com`.
+    pub origin: String,
+    pub kinds: Vec<PermissionKind>,
+}
+
+/// The user's answer to a [`PermissionRequest`]. `Dismiss`
+/// (Esc, close button, navigating away) grants nothing, same
+/// as `Block`; CEF records it differently so the site may ask
+/// again later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Allow,
+    Block,
+    Dismiss,
 }
 
 /// One painted frame, RGBA, ready for texture upload.
@@ -203,6 +258,173 @@ fn with_host(id: BrowserId, f: impl FnOnce(&BrowserHost)) {
     }
 }
 
+/// A permission callback waiting for the shell's answer. The
+/// CEF callback object must be kept alive until it is executed
+/// exactly once; this registry is that owner.
+enum PendingPermission {
+    Media {
+        browser: BrowserId,
+        requested_permissions: u32,
+        callback: MediaAccessCallback,
+    },
+    Prompt {
+        browser: BrowserId,
+        prompt_id: u64,
+        callback: PermissionPromptCallback,
+    },
+}
+
+impl PendingPermission {
+    fn browser(&self) -> BrowserId {
+        match self {
+            Self::Media { browser, .. } | Self::Prompt { browser, .. } => *browser,
+        }
+    }
+
+    /// Execute the CEF callback for `decision`. Media access
+    /// must be allowed with exactly the requested permission
+    /// set (CEF header contract); anything else cancels.
+    fn resolve(self, decision: PermissionDecision) {
+        match self {
+            Self::Media {
+                requested_permissions,
+                callback,
+                ..
+            } => match decision {
+                PermissionDecision::Allow => callback.cont(requested_permissions),
+                PermissionDecision::Block | PermissionDecision::Dismiss => callback.cancel(),
+            },
+            Self::Prompt { callback, .. } => callback.cont(match decision {
+                PermissionDecision::Allow => PermissionRequestResult::ACCEPT,
+                PermissionDecision::Block => PermissionRequestResult::DENY,
+                PermissionDecision::Dismiss => PermissionRequestResult::DISMISS,
+            }),
+        }
+    }
+}
+
+static PENDING_PERMISSIONS: OnceLock<Mutex<HashMap<u64, PendingPermission>>> = OnceLock::new();
+static NEXT_PERMISSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn pending_permissions() -> &'static Mutex<HashMap<u64, PendingPermission>> {
+    PENDING_PERMISSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register a pending request and hand the shell its event.
+/// Returns the request id.
+fn register_permission(
+    tx: &EventTx,
+    browser: BrowserId,
+    origin: String,
+    kinds: Vec<PermissionKind>,
+    pending: PendingPermission,
+) -> u64 {
+    let request_id = NEXT_PERMISSION_ID.fetch_add(1, Ordering::Relaxed);
+    pending_permissions()
+        .lock()
+        .unwrap()
+        .insert(request_id, pending);
+    send(
+        tx,
+        browser,
+        EngineEventKind::PermissionRequested(PermissionRequest {
+            request_id,
+            origin,
+            kinds,
+        }),
+    );
+    request_id
+}
+
+/// Map `cef_media_access_permission_types_t` bits (getUserMedia
+/// and screen capture) onto prompt kinds.
+fn media_permission_kinds(requested: u32) -> Vec<PermissionKind> {
+    let mut kinds = Vec::new();
+    if requested & MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE.get_raw() != 0 {
+        kinds.push(PermissionKind::Camera);
+    }
+    if requested & MediaAccessPermissionTypes::DEVICE_AUDIO_CAPTURE.get_raw() != 0 {
+        kinds.push(PermissionKind::Microphone);
+    }
+    if requested & MediaAccessPermissionTypes::DESKTOP_VIDEO_CAPTURE.get_raw() != 0 {
+        kinds.push(PermissionKind::Other("your screen".to_owned()));
+    }
+    if requested & MediaAccessPermissionTypes::DESKTOP_AUDIO_CAPTURE.get_raw() != 0 {
+        kinds.push(PermissionKind::Other("your system audio".to_owned()));
+    }
+    kinds
+}
+
+/// Map `cef_permission_request_types_t` bits onto prompt kinds.
+/// Every set bit produces a kind: an unnamed permission is
+/// still named in the prompt, never waved through.
+fn prompt_permission_kinds(requested: u32) -> Vec<PermissionKind> {
+    let named: [(PermissionRequestTypes, PermissionKind); 4] = [
+        (
+            PermissionRequestTypes::CAMERA_STREAM,
+            PermissionKind::Camera,
+        ),
+        (
+            PermissionRequestTypes::MIC_STREAM,
+            PermissionKind::Microphone,
+        ),
+        (
+            PermissionRequestTypes::GEOLOCATION,
+            PermissionKind::Geolocation,
+        ),
+        (
+            PermissionRequestTypes::NOTIFICATIONS,
+            PermissionKind::Notifications,
+        ),
+    ];
+    let mut kinds = Vec::new();
+    let mut known = 0u32;
+    for (bit, kind) in named {
+        known |= bit.get_raw();
+        if requested & bit.get_raw() != 0 {
+            kinds.push(kind);
+        }
+    }
+    let other_labels: [(PermissionRequestTypes, &str); 14] = [
+        (PermissionRequestTypes::CLIPBOARD, "your clipboard"),
+        (PermissionRequestTypes::LOCAL_FONTS, "your local fonts"),
+        (PermissionRequestTypes::MIDI_SYSEX, "your MIDI devices"),
+        (
+            PermissionRequestTypes::MULTIPLE_DOWNLOADS,
+            "multiple automatic downloads",
+        ),
+        (PermissionRequestTypes::POINTER_LOCK, "your pointer"),
+        (PermissionRequestTypes::KEYBOARD_LOCK, "your keyboard"),
+        (
+            PermissionRequestTypes::FILE_SYSTEM_ACCESS,
+            "files on this device",
+        ),
+        (PermissionRequestTypes::SENSORS, "your device sensors"),
+        (PermissionRequestTypes::LOCAL_NETWORK, "your local network"),
+        (
+            PermissionRequestTypes::LOOPBACK_NETWORK,
+            "services on this device",
+        ),
+        (PermissionRequestTypes::WINDOW_MANAGEMENT, "your windows"),
+        (PermissionRequestTypes::STORAGE_ACCESS, "site storage"),
+        (PermissionRequestTypes::IDLE_DETECTION, "your idle state"),
+        (
+            PermissionRequestTypes::CAMERA_PAN_TILT_ZOOM,
+            "camera pan, tilt and zoom",
+        ),
+    ];
+    for (bit, label) in other_labels {
+        known |= bit.get_raw();
+        if requested & bit.get_raw() != 0 {
+            kinds.push(PermissionKind::Other(label.to_owned()));
+        }
+    }
+    if requested & !known != 0 {
+        kinds.push(PermissionKind::Other("a device permission".to_owned()));
+    }
+    kinds
+}
+
 fn send(tx: &EventTx, browser: BrowserId, kind: EngineEventKind) {
     let _ = tx.send(EngineEvent { browser, kind });
 }
@@ -269,6 +491,146 @@ wrap_client! {
 
         fn render_handler(&self) -> Option<RenderHandler> {
             Some(EngineRenderHandler::new(self.shared.clone()))
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(EngineFindHandler::new(self.id, self.tx.clone()))
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(EnginePermissionHandler::new(self.id, self.tx.clone()))
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct EngineFindHandler {
+        id: BrowserId,
+        tx: EventTx,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: i32,
+            count: i32,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: i32,
+            final_update: i32,
+        ) {
+            send(
+                &self.tx,
+                self.id,
+                EngineEventKind::FindResult {
+                    count,
+                    active: active_match_ordinal,
+                    final_update: final_update != 0,
+                },
+            );
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct EnginePermissionHandler {
+        id: BrowserId,
+        tx: EventTx,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> i32 {
+            // Returning 1 promises the callback will be executed
+            // later, when the user answers the prompt. Without a
+            // callback there is nothing to promise: return 0 and
+            // CEF's default (deny, Alloy style) applies.
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let origin = requesting_origin
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            register_permission(
+                &self.tx,
+                self.id,
+                origin,
+                media_permission_kinds(requested_permissions),
+                PendingPermission::Media {
+                    browser: self.id,
+                    requested_permissions,
+                    callback: callback.clone(),
+                },
+            );
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> i32 {
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let origin = requesting_origin
+                .map(CefString::to_string)
+                .unwrap_or_default();
+            register_permission(
+                &self.tx,
+                self.id,
+                origin,
+                prompt_permission_kinds(requested_permissions),
+                PendingPermission::Prompt {
+                    browser: self.id,
+                    prompt_id,
+                    callback: callback.clone(),
+                },
+            );
+            1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            // CEF resolved this prompt itself (or our own answer
+            // landed). Drop the pending callback without
+            // executing it again and tell the shell to hide the
+            // prompt if it is still showing.
+            let request_id = {
+                let mut pending = pending_permissions().lock().unwrap();
+                let found = pending.iter().find_map(|(request_id, entry)| match entry {
+                    PendingPermission::Prompt {
+                        browser,
+                        prompt_id: known,
+                        ..
+                    } if *browser == self.id && *known == prompt_id => Some(*request_id),
+                    _ => None,
+                });
+                if let Some(request_id) = found {
+                    pending.remove(&request_id);
+                }
+                found
+            };
+            if let Some(request_id) = request_id {
+                send(
+                    &self.tx,
+                    self.id,
+                    EngineEventKind::PermissionDismissed { request_id },
+                );
+            }
         }
     }
 }
@@ -641,7 +1003,57 @@ impl Engine {
     /// an unknown id is a no-op.
     pub fn close_browser(&mut self, id: BrowserId) {
         self.states.remove(&id);
+        // A closing tab's permission prompts are dismissed,
+        // granting nothing, rather than leaking callbacks.
+        let orphaned: Vec<PendingPermission> = {
+            let mut pending = pending_permissions().lock().unwrap();
+            let ids: Vec<u64> = pending
+                .iter()
+                .filter(|(_, entry)| entry.browser() == id)
+                .map(|(request_id, _)| *request_id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|request_id| pending.remove(&request_id))
+                .collect()
+        };
+        for entry in orphaned {
+            entry.resolve(PermissionDecision::Dismiss);
+        }
         with_host(id, |host| host.close_browser(1));
+    }
+
+    /// Answer a pending permission request. Returns false when
+    /// the request is unknown (already answered or dismissed);
+    /// the first answer wins and the CEF callback runs once.
+    pub fn respond_permission(&self, request_id: u64, decision: PermissionDecision) -> bool {
+        let pending = pending_permissions().lock().unwrap().remove(&request_id);
+        match pending {
+            Some(entry) => {
+                entry.resolve(decision);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Find `text` in the page (Ctrl+F). `find_next` false
+    /// starts a new search; true moves to the next/previous
+    /// match. Results arrive as [`EngineEventKind::FindResult`].
+    pub fn find(&self, id: BrowserId, text: &str, forward: bool, find_next: bool) {
+        let text = CefString::from(text);
+        with_host(id, |host| {
+            host.find(
+                Some(&text),
+                i32::from(forward),
+                0, // case-insensitive, like other browsers' default
+                i32::from(find_next),
+            )
+        });
+    }
+
+    /// Stop finding and clear the match highlight.
+    pub fn stop_finding(&self, id: BrowserId) {
+        with_host(id, |host| host.stop_finding(1));
     }
 
     /// Make tab `id` the visible one: unhide it, focus it, ask
@@ -923,4 +1335,37 @@ fn shutdown_cef() {
     // `cef::shutdown`, renamed at the import site would shadow this
     // module's own `shutdown`; call it fully qualified.
     cef::shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_kinds_map_camera_and_microphone() {
+        let requested = MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE.get_raw()
+            | MediaAccessPermissionTypes::DEVICE_AUDIO_CAPTURE.get_raw();
+        assert_eq!(
+            media_permission_kinds(requested),
+            vec![PermissionKind::Camera, PermissionKind::Microphone]
+        );
+        assert!(media_permission_kinds(0).is_empty());
+    }
+
+    #[test]
+    fn prompt_kinds_cover_named_and_unknown_bits() {
+        let requested = PermissionRequestTypes::GEOLOCATION.get_raw()
+            | PermissionRequestTypes::NOTIFICATIONS.get_raw();
+        assert_eq!(
+            prompt_permission_kinds(requested),
+            vec![PermissionKind::Geolocation, PermissionKind::Notifications]
+        );
+        // An unnamed bit still prompts, as a generic permission.
+        let kinds = prompt_permission_kinds(PermissionRequestTypes::AR_SESSION.get_raw());
+        assert_eq!(
+            kinds,
+            vec![PermissionKind::Other("a device permission".to_owned())]
+        );
+        assert!(prompt_permission_kinds(0).is_empty());
+    }
 }

@@ -25,6 +25,91 @@
 /// somewhere real. Distinct from `about:blank`, which stays a
 /// genuinely blank page when a site or the user asks for it.
 pub const NEW_TAB_URL: &str = "about:newtab";
+/// Native Settings page (design 08), rendered by the shell.
+pub const SETTINGS_URL: &str = "about:settings";
+/// Native History page (design 10), rendered by the shell.
+pub const HISTORY_URL: &str = "about:history";
+/// Native Bookmarks manager (design 11), rendered by the shell.
+pub const BOOKMARKS_URL: &str = "about:bookmarks";
+
+/// A page FeatherTab renders itself instead of in CEF. Internal
+/// pages have no browser and no renderer RAM, like the New Tab
+/// page they grew from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalPage {
+    NewTab,
+    Settings,
+    History,
+    Bookmarks,
+}
+
+impl InternalPage {
+    /// Parse an internal address. The canonical form is
+    /// `about:<name>`; `feathertab://<name>` (the form the
+    /// design screens show) is accepted as an alias. Matching
+    /// is case-insensitive and ignores a trailing slash.
+    pub fn from_url(url: &str) -> Option<Self> {
+        let lower = url.trim().to_ascii_lowercase();
+        let name = lower
+            .strip_prefix("about:")
+            .or_else(|| lower.strip_prefix("feathertab://"))?;
+        match name.trim_end_matches('/') {
+            "newtab" => Some(Self::NewTab),
+            "settings" => Some(Self::Settings),
+            "history" => Some(Self::History),
+            "bookmarks" => Some(Self::Bookmarks),
+            _ => None,
+        }
+    }
+
+    /// The canonical address-bar form.
+    pub fn url(self) -> &'static str {
+        match self {
+            Self::NewTab => NEW_TAB_URL,
+            Self::Settings => SETTINGS_URL,
+            Self::History => HISTORY_URL,
+            Self::Bookmarks => BOOKMARKS_URL,
+        }
+    }
+
+    /// Tab-strip / window title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::NewTab => "New Tab",
+            Self::Settings => "Settings",
+            Self::History => "History",
+            Self::Bookmarks => "Bookmarks",
+        }
+    }
+}
+
+/// Tab-sleep policy from the profile settings (design 08).
+/// The exemptions are settings, not constants: turning
+/// "never sleep pinned tabs" off lets pinned tabs sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SleepPolicy {
+    /// Automatic sleep master switch. Manual sleep still works
+    /// when this is off.
+    pub enabled: bool,
+    /// Inactivity before an inactive tab sleeps, in seconds.
+    /// 0 also disables automatic sleep (testing override).
+    pub timeout_secs: u64,
+    pub never_sleep_pinned: bool,
+    pub never_sleep_audio: bool,
+}
+
+impl SleepPolicy {
+    /// The shipped defaults: sleep after `timeout_secs`,
+    /// pinned and audible tabs exempt.
+    pub fn new(timeout_secs: u64) -> Self {
+        Self {
+            enabled: true,
+            timeout_secs,
+            never_sleep_pinned: true,
+            never_sleep_audio: true,
+        }
+    }
+}
 
 /// Stable identity for a tab within a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -87,12 +172,26 @@ impl Tab {
         self.url == NEW_TAB_URL
     }
 
+    /// The native page this tab shows, if any.
+    pub fn internal_page(&self) -> Option<InternalPage> {
+        InternalPage::from_url(&self.url)
+    }
+
+    /// True for every native page (New Tab, Settings, History,
+    /// Bookmarks): no CEF browser exists for these tabs.
+    pub fn is_internal_page(&self) -> bool {
+        self.internal_page().is_some()
+    }
+
     /// What the tab strip shows: the page title, falling back to the
     /// host, then to a neutral label. Never an empty tab.
     pub fn display_title(&self) -> &str {
         // CEF reports the literal "about:blank" as a blank
         // page's title; that is not a title worth showing. The
         // New Tab page has no engine title at all.
+        if let Some(page) = self.internal_page() {
+            return page.title();
+        }
         let title = self.title.trim();
         if !title.is_empty() && title != "about:blank" {
             return title;
@@ -296,6 +395,51 @@ impl Tabs {
         }
     }
 
+    /// Duplicate a tab (tab context menu): a fresh tab at the
+    /// same URL, inserted right after the original and made
+    /// active. The copy starts awake and unpinned; a sleeping
+    /// original stays asleep. Unknown id is `None`.
+    pub fn duplicate(&mut self, id: TabId) -> Option<TabId> {
+        let index = self.index_of(id)?;
+        let (url, title, favicon_urls) = {
+            let original = &self.tabs[index];
+            (
+                original.url.clone(),
+                original.title.clone(),
+                original.favicon_urls.clone(),
+            )
+        };
+        self.tabs[self.active].last_active_secs = self.clock_secs;
+        let new_id = self.fresh_id();
+        let mut tab = Tab::new(new_id, url);
+        tab.title = title;
+        tab.favicon_urls = favicon_urls;
+        tab.last_active_secs = self.clock_secs;
+        self.tabs.insert(index + 1, tab);
+        self.active = index + 1;
+        Some(new_id)
+    }
+
+    /// Close every tab except `keep` (tab context menu), which
+    /// becomes the active tab. Returns the closed ids so the
+    /// shell can tear their browsers down. Unknown keep id
+    /// closes nothing.
+    pub fn close_others(&mut self, keep: TabId) -> Vec<TabId> {
+        if self.index_of(keep).is_none() {
+            return Vec::new();
+        }
+        let closed: Vec<TabId> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|id| *id != keep)
+            .collect();
+        self.tabs.retain(|tab| tab.id == keep);
+        self.active = 0;
+        self.tabs[0].last_active_secs = self.clock_secs;
+        closed
+    }
+
     /// Ctrl+Tab: activate the next tab, wrapping at the end.
     pub fn cycle_next(&mut self) {
         let next = (self.active + 1) % self.tabs.len();
@@ -322,38 +466,89 @@ impl Tabs {
         self.tabs[self.active].last_active_secs = now_secs;
     }
 
-    fn may_sleep(&self, index: usize) -> bool {
+    fn may_sleep(&self, index: usize, policy: SleepPolicy) -> bool {
         let tab = &self.tabs[index];
-        index != self.active && !tab.asleep && !tab.pinned && !tab.audible && !tab.loading
+        index != self.active
+            && !tab.asleep
+            && !tab.loading
+            && !(policy.never_sleep_pinned && tab.pinned)
+            && !(policy.never_sleep_audio && tab.audible)
+            // Native pages have no browser; sleeping one would
+            // only dim its title for no RAM back.
+            && !tab.is_internal_page()
     }
 
-    /// Tabs whose inactivity reached `timeout_secs` and may
-    /// sleep now. A timeout of 0 disables automatic sleep
-    /// (manual sleep still works). Inactivity is measured from
-    /// when the tab was last active or opened.
-    pub fn sleep_candidates(&mut self, now_secs: u64, timeout_secs: u64) -> Vec<TabId> {
+    /// Whether `id` could sleep under `policy` right now
+    /// (context-menu enablement). The active tab never sleeps;
+    /// the shell switches away first for "sleep this tab now".
+    pub fn can_sleep(&self, id: TabId, policy: SleepPolicy) -> bool {
+        self.index_of(id)
+            .is_some_and(|index| self.may_sleep(index, policy))
+    }
+
+    /// Whether "sleep this tab now" can work on `id`: like
+    /// [`Self::can_sleep`], but the active tab qualifies when
+    /// another tab exists for the shell to switch to first.
+    /// The only tab can never sleep — the window would have
+    /// nothing to show.
+    pub fn can_sleep_manually(&self, id: TabId, policy: SleepPolicy) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        if index == self.active {
+            if self.tabs.len() < 2 {
+                return false;
+            }
+            let tab = &self.tabs[index];
+            !tab.asleep
+                && !tab.loading
+                && !(policy.never_sleep_pinned && tab.pinned)
+                && !(policy.never_sleep_audio && tab.audible)
+                && !tab.is_internal_page()
+        } else {
+            self.may_sleep(index, policy)
+        }
+    }
+
+    /// Tabs whose inactivity reached the policy timeout and may
+    /// sleep now. Automatic sleep off (or a zero timeout, the
+    /// testing override) means no candidates; manual sleep
+    /// still works. Inactivity is measured from when the tab
+    /// was last active or opened.
+    pub fn sleep_candidates_with_policy(
+        &mut self,
+        now_secs: u64,
+        policy: SleepPolicy,
+    ) -> Vec<TabId> {
         self.note_activity(now_secs);
-        if timeout_secs == 0 {
+        if !policy.enabled || policy.timeout_secs == 0 {
             return Vec::new();
         }
         (0..self.tabs.len())
             .filter(|&index| {
-                self.may_sleep(index)
-                    && now_secs.saturating_sub(self.tabs[index].last_active_secs) >= timeout_secs
+                self.may_sleep(index, policy)
+                    && now_secs.saturating_sub(self.tabs[index].last_active_secs)
+                        >= policy.timeout_secs
             })
             .map(|index| self.tabs[index].id)
             .collect()
     }
 
+    /// [`Self::sleep_candidates_with_policy`] with the default
+    /// exemptions (pinned/audible never sleep).
+    pub fn sleep_candidates(&mut self, now_secs: u64, timeout_secs: u64) -> Vec<TabId> {
+        self.sleep_candidates_with_policy(now_secs, SleepPolicy::new(timeout_secs))
+    }
+
     /// Put one tab to sleep, keeping its saved URL/title.
     /// Refuses (returns false) for the active tab and for
-    /// pinned/audible/loading/already-asleep tabs, so a stale
-    /// candidate list can never sleep the wrong tab.
-    pub fn sleep_tab(&mut self, id: TabId) -> bool {
+    /// tabs the policy exempts, so a stale candidate list can
+    /// never sleep the wrong tab.
+    pub fn sleep_tab_with_policy(&mut self, id: TabId, policy: SleepPolicy) -> bool {
         let Some(index) = self.index_of(id) else {
             return false;
         };
-        if !self.may_sleep(index) {
+        if !self.may_sleep(index, policy) {
             return false;
         }
         self.tabs[index].asleep = true;
@@ -362,16 +557,30 @@ impl Tabs {
         true
     }
 
-    /// Manual "sleep inactive tabs now" (Ctrl+Shift+S): every
-    /// tab that may sleep, regardless of the timeout. Returns
-    /// the tabs actually put to sleep.
-    pub fn sleep_inactive(&mut self, now_secs: u64) -> Vec<TabId> {
+    /// [`Self::sleep_tab_with_policy`] with default exemptions.
+    pub fn sleep_tab(&mut self, id: TabId) -> bool {
+        self.sleep_tab_with_policy(id, SleepPolicy::new(0))
+    }
+
+    /// Manual "sleep inactive tabs now" (Ctrl+Shift+S, main
+    /// menu): every tab that may sleep under the policy's
+    /// exemptions, regardless of the automatic switch/timeout.
+    /// Returns the tabs actually put to sleep.
+    pub fn sleep_inactive_with_policy(&mut self, now_secs: u64, policy: SleepPolicy) -> Vec<TabId> {
         self.note_activity(now_secs);
         let ids: Vec<TabId> = (0..self.tabs.len())
-            .filter(|&index| self.may_sleep(index))
+            .filter(|&index| self.may_sleep(index, policy))
             .map(|index| self.tabs[index].id)
             .collect();
-        ids.into_iter().filter(|id| self.sleep_tab(*id)).collect()
+        ids.into_iter()
+            .filter(|id| self.sleep_tab_with_policy(*id, policy))
+            .collect()
+    }
+
+    /// [`Self::sleep_inactive_with_policy`] with default
+    /// exemptions.
+    pub fn sleep_inactive(&mut self, now_secs: u64) -> Vec<TabId> {
+        self.sleep_inactive_with_policy(now_secs, SleepPolicy::new(0))
     }
 
     /// Wake a sleeping tab: it is awake and active-now again;
@@ -835,5 +1044,114 @@ mod tests {
         tabs.close_by_id(all[0], "about:blank").unwrap();
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs.asleep_count(), 0);
+    }
+    #[test]
+    fn internal_pages_parse_and_title() {
+        assert_eq!(
+            InternalPage::from_url("about:settings"),
+            Some(InternalPage::Settings)
+        );
+        assert_eq!(
+            InternalPage::from_url("ABOUT:History"),
+            Some(InternalPage::History)
+        );
+        assert_eq!(
+            InternalPage::from_url("feathertab://bookmarks/"),
+            Some(InternalPage::Bookmarks)
+        );
+        assert_eq!(InternalPage::from_url("about:blank"), None);
+        assert_eq!(InternalPage::from_url("https://example.com/"), None);
+        for page in [
+            InternalPage::NewTab,
+            InternalPage::Settings,
+            InternalPage::History,
+            InternalPage::Bookmarks,
+        ] {
+            assert_eq!(InternalPage::from_url(page.url()), Some(page));
+            let tabs = Tabs::new(page.url());
+            assert!(tabs.active().is_internal_page());
+            assert_eq!(tabs.active().display_title(), page.title());
+        }
+    }
+
+    #[test]
+    fn duplicate_and_close_others() {
+        let mut tabs = three_tabs();
+        let all = ids(&tabs);
+        tabs.activate(0);
+        let copy = tabs.duplicate(all[0]).unwrap();
+        assert_ne!(copy, all[0]);
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs.active().id, copy, "the copy becomes active");
+        assert_eq!(tabs.active().url, "https://one.example/");
+        assert_eq!(tabs.index_of(copy), Some(1), "inserted after the original");
+        assert!(tabs.duplicate(TabId(999)).is_none());
+
+        let closed = tabs.close_others(all[2]);
+        assert_eq!(closed.len(), 3);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.active().id, all[2]);
+        assert!(tabs.close_others(TabId(999)).is_empty());
+        assert_eq!(tabs.len(), 1, "unknown keep id closes nothing");
+    }
+
+    #[test]
+    fn sleep_policy_switches_and_exemptions() {
+        let mut tabs = three_tabs();
+        let all = ids(&tabs);
+        tabs.activate(2);
+        tabs.toggle_pinned(all[0]);
+        tabs.on_audible_changed(all[1], true);
+
+        // Defaults: pinned and audible are exempt, automatic on.
+        let policy = SleepPolicy::new(90);
+        assert!(tabs
+            .sleep_candidates_with_policy(100_000, policy)
+            .is_empty());
+        assert!(!tabs.can_sleep(all[0], policy));
+        assert!(!tabs.can_sleep(all[1], policy));
+        assert!(!tabs.can_sleep(all[2], policy), "active never sleeps");
+        assert!(
+            tabs.can_sleep_manually(all[2], policy),
+            "but sleep-now can switch away first"
+        );
+        let single = Tabs::new("https://example.com/");
+        assert!(!single.can_sleep_manually(single.active().id, policy));
+
+        // Exemptions off: both may sleep, manually and
+        // automatically.
+        let open_policy = SleepPolicy {
+            never_sleep_pinned: false,
+            never_sleep_audio: false,
+            ..policy
+        };
+        assert!(tabs.can_sleep(all[0], open_policy));
+        assert_eq!(
+            tabs.sleep_candidates_with_policy(100_000, open_policy),
+            vec![all[0], all[1]]
+        );
+
+        // Automatic switch off: no candidates, manual still works.
+        let manual_only = SleepPolicy {
+            enabled: false,
+            ..open_policy
+        };
+        assert!(tabs
+            .sleep_candidates_with_policy(100_000, manual_only)
+            .is_empty());
+        assert_eq!(
+            tabs.sleep_inactive_with_policy(100_001, manual_only),
+            vec![all[0], all[1]]
+        );
+        assert_eq!(tabs.asleep_count(), 2);
+    }
+
+    #[test]
+    fn internal_pages_never_sleep() {
+        let mut tabs = Tabs::new(SETTINGS_URL);
+        tabs.open("https://example.com/");
+        let settings = tabs.iter().next().unwrap().id;
+        assert!(!tabs.can_sleep(settings, SleepPolicy::new(0)));
+        assert!(tabs.sleep_inactive(100_000).is_empty());
     }
 }

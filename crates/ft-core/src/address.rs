@@ -12,6 +12,8 @@
 //! one-line change, and the user can already switch it in the
 //! profile.
 
+use crate::tab::InternalPage;
+
 /// What the shell should do with address-bar input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressAction {
@@ -178,6 +180,11 @@ pub fn resolve_address_input(input: &str) -> AddressAction {
             };
         }
     }
+    // Internal pages canonicalize to `about:<name>` (the
+    // `feathertab://<name>` design form is an accepted alias).
+    if let Some(page) = InternalPage::from_url(text) {
+        return AddressAction::Navigate(page.url().to_owned());
+    }
     if lower.starts_with("about:") {
         return AddressAction::Navigate(text.to_owned());
     }
@@ -300,6 +307,28 @@ mod tests {
         assert_eq!(
             nav("file:///tmp/fixture.html"),
             AddressAction::Navigate("file:///tmp/fixture.html".to_owned())
+        );
+    }
+
+    #[test]
+    fn internal_pages_canonicalize() {
+        for (input, expected) in [
+            ("about:settings", "about:settings"),
+            ("ABOUT:History", "about:history"),
+            ("feathertab://bookmarks", "about:bookmarks"),
+            ("feathertab://settings/", "about:settings"),
+            ("about:newtab", "about:newtab"),
+        ] {
+            assert_eq!(
+                nav(input),
+                AddressAction::Navigate(expected.to_owned()),
+                "input: {input}"
+            );
+        }
+        // Unknown internal names stay ordinary about: URLs.
+        assert_eq!(
+            nav("about:config"),
+            AddressAction::Navigate("about:config".to_owned())
         );
     }
 

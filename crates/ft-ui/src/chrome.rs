@@ -12,12 +12,14 @@
 //! clicking one wakes it. The toolbar carries the RAM pill —
 //! real process-tree memory and the asleep count — a pin
 //! toggle for the active tab (pinned tabs never sleep) and the
-//! dark/light theme toggle. Non-URL address text searches on
-//! the configured engine.
+//! dark/light theme toggle, and the hamburger main menu
+//! (design 09). Right-clicking a tab opens its context menu:
+//! reload, duplicate, pin, sleep now, close, close others.
+//! Non-URL address text searches on the configured engine.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use ft_core::{
-    format_memory, resolve_input, AddressAction, Bookmark, SearchEngine, Suggestion,
+    format_memory, resolve_input, AddressAction, Bookmark, InternalPage, SearchEngine, Suggestion,
     SuggestionSource, Tab, TabId, Tabs, NEW_TAB_URL,
 };
 
@@ -42,6 +44,23 @@ pub enum ChromeAction {
     TogglePin,
     /// Sun/moon button: switch dark/light theme (persisted).
     ToggleTheme,
+    /// Main menu: open a native page (Settings/History/Bookmarks)
+    /// in the current tab.
+    OpenInternal(InternalPage),
+    /// Main menu About row: Settings page, About section.
+    OpenAbout,
+    /// Main menu: sleep every inactive tab now.
+    SleepInactive,
+    /// Tab context menu: reload that tab.
+    ReloadTab(TabId),
+    /// Tab context menu: duplicate that tab.
+    DuplicateTab(TabId),
+    /// Tab context menu: pin/unpin that tab.
+    TogglePinTab(TabId),
+    /// Tab context menu: sleep that tab now.
+    SleepTab(TabId),
+    /// Tab context menu: close every tab except that one.
+    CloseOtherTabs(TabId),
 }
 
 /// Profile data the chrome draws but does not own: the shell
@@ -68,6 +87,16 @@ pub struct ChromeData<'a> {
     pub can_go_back: bool,
     /// Forward is available, likewise.
     pub can_go_forward: bool,
+    /// Show the RAM pill (Settings → Appearance). When off, the
+    /// address bar takes the space back.
+    pub show_ram_pill: bool,
+    /// Whether "Sleep inactive tabs now" would sleep anything.
+    pub can_sleep_inactive: bool,
+    /// Whether each tab could sleep now, by tab id (context
+    /// menu enablement under the current sleep policy).
+    pub sleepable: &'a [TabId],
+    /// Version string for the main menu's About row.
+    pub version: &'a str,
 }
 
 /// Chrome-local state: what is being typed, and the hint shown
@@ -88,6 +117,15 @@ pub struct Chrome {
     suggestions_dismissed: bool,
     /// Last drawn address-bar rect, for dropdown placement.
     address_rect: Option<Rect>,
+    /// Hamburger menu open, and where its button is.
+    main_menu_open: bool,
+    main_menu_anchor: Option<Rect>,
+    main_menu_rect: Option<Rect>,
+    /// Tab context menu: which tab, and where it was opened.
+    /// (tab, menu position, tab rect — the anchor whose press
+    /// opened the menu and must not dismiss it the same frame).
+    tab_menu: Option<(TabId, Pos2, Rect)>,
+    tab_menu_rect: Option<Rect>,
 }
 
 /// What the address bar shows for a tab URL. The New Tab page
@@ -113,6 +151,11 @@ impl Chrome {
             suggestion_query: String::new(),
             suggestions_dismissed: false,
             address_rect: None,
+            main_menu_open: false,
+            main_menu_anchor: None,
+            main_menu_rect: None,
+            tab_menu: None,
+            tab_menu_rect: None,
         }
     }
 
@@ -170,7 +213,206 @@ impl Chrome {
             self.show_bookmarks_bar(ui, data.bookmarks, data.palette, &mut actions);
         }
         self.show_suggestions(ui, data.suggestions, data.palette, &mut actions);
+        self.show_main_menu(ui, data, &mut actions);
+        self.show_tab_menu(ui, tabs, data, &mut actions);
         actions
+    }
+
+    /// Close both menus (the shell calls this when the active
+    /// tab changes under them).
+    /// Whether a menu or the suggestions dropdown is floating
+    /// over the page: the shell must not forward those clicks
+    /// to the page underneath.
+    pub fn overlay_open(&self) -> bool {
+        self.main_menu_open
+            || self.tab_menu.is_some()
+            || (self.address_focused
+                && !self.suggestions_dismissed
+                && !self.address_text.trim().is_empty())
+    }
+
+    pub fn close_menus(&mut self) {
+        self.main_menu_open = false;
+        self.tab_menu = None;
+    }
+
+    /// The hamburger menu (design 09): New tab, History,
+    /// Bookmarks, the sleep action in teal, Settings, theme,
+    /// About. Clicking outside or Esc closes it.
+    fn show_main_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &ChromeData<'_>,
+        actions: &mut Vec<ChromeAction>,
+    ) {
+        if !self.main_menu_open {
+            return;
+        }
+        let palette = data.palette;
+        let anchor = self.main_menu_anchor.unwrap_or(Rect::NOTHING);
+        let pos = Pos2::new((anchor.max.x - 300.0).max(8.0), anchor.max.y + 6.0);
+        let mut chosen: Option<ChromeAction> = None;
+        let area = egui::Area::new(egui::Id::unique("ft-main-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                let frame = egui::Frame::new()
+                    .fill(palette.tab_active_bg)
+                    .stroke(Stroke::new(1.0, palette.separator))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(6));
+                frame.show(ui, |ui| {
+                    ui.set_width(288.0);
+                    let theme_label = if palette.dark {
+                        "Light theme"
+                    } else {
+                        "Dark theme"
+                    };
+                    let rows: [(&str, &str, bool, bool, ChromeAction); 8] = [
+                        ("New tab", "Ctrl+T", true, false, ChromeAction::NewTab),
+                        (
+                            "History",
+                            "Ctrl+H",
+                            true,
+                            false,
+                            ChromeAction::OpenInternal(InternalPage::History),
+                        ),
+                        (
+                            "Bookmarks",
+                            "Ctrl+Shift+O",
+                            true,
+                            false,
+                            ChromeAction::OpenInternal(InternalPage::Bookmarks),
+                        ),
+                        (
+                            "Sleep inactive tabs now",
+                            "Ctrl+Shift+S",
+                            data.can_sleep_inactive,
+                            true,
+                            ChromeAction::SleepInactive,
+                        ),
+                        (
+                            "Settings",
+                            "",
+                            true,
+                            false,
+                            ChromeAction::OpenInternal(InternalPage::Settings),
+                        ),
+                        (theme_label, "", true, false, ChromeAction::ToggleTheme),
+                        ("About FeatherTab", "", true, false, ChromeAction::OpenAbout),
+                        // Version row: informational, never fires.
+                        ("Version", data.version, false, false, ChromeAction::NewTab),
+                    ];
+                    for (label, shortcut, enabled, accent, action) in rows {
+                        if menu_row(ui, palette, label, shortcut, enabled, accent) {
+                            chosen = Some(action);
+                        }
+                    }
+                });
+            });
+        self.main_menu_rect = Some(area.response.rect);
+        if let Some(action) = chosen {
+            actions.push(action);
+            self.main_menu_open = false;
+            return;
+        }
+        if menu_dismissed(ui, self.main_menu_rect, Some(anchor)) {
+            self.main_menu_open = false;
+        }
+    }
+
+    /// The tab right-click menu (design 09).
+    fn show_tab_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        tabs: &Tabs,
+        data: &ChromeData<'_>,
+        actions: &mut Vec<ChromeAction>,
+    ) {
+        let Some((tab_id, pos, tab_rect)) = self.tab_menu else {
+            return;
+        };
+        let Some(tab) = tabs.get(tab_id) else {
+            self.tab_menu = None;
+            return;
+        };
+        let palette = data.palette;
+        // The shell lists every tab "sleep now" would work on,
+        // including the active tab (it switches away first).
+        let sleepable = data.sleepable.contains(&tab_id);
+        let mut chosen: Option<ChromeAction> = None;
+        let area = egui::Area::new(egui::Id::unique("ft-tab-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                let frame = egui::Frame::new()
+                    .fill(palette.tab_active_bg)
+                    .stroke(Stroke::new(1.0, palette.separator))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(6));
+                frame.show(ui, |ui| {
+                    ui.set_width(264.0);
+                    let pin_label = if tab.pinned { "Unpin tab" } else { "Pin tab" };
+                    let rows: [(&str, &str, bool, bool, ChromeAction); 6] = [
+                        (
+                            "Reload tab",
+                            "Ctrl+R",
+                            !tab.is_internal_page() && !tab.asleep,
+                            false,
+                            ChromeAction::ReloadTab(tab_id),
+                        ),
+                        (
+                            "Duplicate tab",
+                            "",
+                            true,
+                            false,
+                            ChromeAction::DuplicateTab(tab_id),
+                        ),
+                        (
+                            pin_label,
+                            "",
+                            true,
+                            false,
+                            ChromeAction::TogglePinTab(tab_id),
+                        ),
+                        (
+                            "Sleep this tab now",
+                            "",
+                            sleepable,
+                            true,
+                            ChromeAction::SleepTab(tab_id),
+                        ),
+                        (
+                            "Close tab",
+                            "Ctrl+W",
+                            true,
+                            false,
+                            ChromeAction::CloseTab(tab_id),
+                        ),
+                        (
+                            "Close other tabs",
+                            "",
+                            tabs.len() > 1,
+                            false,
+                            ChromeAction::CloseOtherTabs(tab_id),
+                        ),
+                    ];
+                    for (label, shortcut, enabled, accent, action) in rows {
+                        if menu_row(ui, palette, label, shortcut, enabled, accent) {
+                            chosen = Some(action);
+                        }
+                    }
+                });
+            });
+        self.tab_menu_rect = Some(area.response.rect);
+        if let Some(action) = chosen {
+            actions.push(action);
+            self.tab_menu = None;
+            return;
+        }
+        if menu_dismissed(ui, self.tab_menu_rect, Some(tab_rect)) {
+            self.tab_menu = None;
+        }
     }
 
     fn show_bookmarks_bar(
@@ -295,8 +537,21 @@ impl Chrome {
                     let tab_width = ((available - spacing * (count - 1.0)) / count)
                         .clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
                     let active_id = tabs.active().id;
+                    let mut menu_request = None;
                     for tab in tabs.iter() {
-                        draw_tab(ui, palette, tab, tab.id == active_id, tab_width, actions);
+                        draw_tab(
+                            ui,
+                            palette,
+                            tab,
+                            tab.id == active_id,
+                            tab_width,
+                            actions,
+                            &mut menu_request,
+                        );
+                    }
+                    if let Some((tab_id, pos, tab_rect)) = menu_request {
+                        self.tab_menu = Some((tab_id, pos, tab_rect));
+                        self.main_menu_open = false;
                     }
                     if icon_button(ui, palette, Icon::Plus, true, "New tab (Ctrl+T)") {
                         actions.push(ChromeAction::NewTab);
@@ -352,13 +607,39 @@ impl Chrome {
                         actions.push(ChromeAction::Reload);
                     }
                     self.show_address_bar(ui, tab, data, actions);
-                    ram_pill(ui, palette, data.ram_bytes, data.asleep_count);
+                    if data.show_ram_pill {
+                        ram_pill(ui, palette, data.ram_bytes, data.asleep_count);
+                    }
                     if pin_button(ui, palette, tab.pinned) {
                         actions.push(ChromeAction::TogglePin);
                     }
                     if theme_button(ui, palette) {
                         actions.push(ChromeAction::ToggleTheme);
                     }
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::splat(theme::ICON_BUTTON_SIZE), Sense::click());
+                    self.main_menu_anchor = Some(rect);
+                    let painter = ui.painter_at(rect);
+                    if response.hovered() || self.main_menu_open {
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::same(theme::RADIUS_BUTTON),
+                            palette.hover_bg,
+                        );
+                    }
+                    let c = rect.center();
+                    let stroke = Stroke::new(1.8, palette.text);
+                    for dy in [-5.0, 0.0, 5.0] {
+                        painter.line_segment(
+                            [c + Vec2::new(-7.0, dy), c + Vec2::new(7.0, dy)],
+                            stroke,
+                        );
+                    }
+                    if response.clicked() {
+                        self.main_menu_open = !self.main_menu_open;
+                        self.tab_menu = None;
+                    }
+                    response.on_hover_text("Menu");
                 });
                 if let Some(hint) = &self.hint {
                     ui.label(
@@ -393,9 +674,14 @@ impl Chrome {
         } else {
             palette.address_bg
         };
-        // Reserve room for the RAM pill and the pin/theme
-        // buttons that follow the address bar in the toolbar row.
-        let reserved = theme::RAM_PILL_WIDTH + theme::ICON_BUTTON_SIZE * 2.0 + 24.0;
+        // Reserve room for the RAM pill (when shown) and the
+        // pin/theme/menu buttons after the address bar.
+        let pill = if data.show_ram_pill {
+            theme::RAM_PILL_WIDTH + 6.0
+        } else {
+            0.0
+        };
+        let reserved = pill + theme::ICON_BUTTON_SIZE * 3.0 + 24.0;
         let width = (ui.available_width() - reserved).max(120.0);
         let frame = egui::Frame::new()
             .fill(bg)
@@ -529,6 +815,80 @@ impl Chrome {
         });
         self.address_rect = Some(frame_response.response.rect);
     }
+}
+
+/// One menu row: label left, shortcut right, teal for the
+/// sleep actions (design 09). Returns true when clicked;
+/// disabled rows never fire.
+fn menu_row(
+    ui: &mut egui::Ui,
+    palette: Palette,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    accent: bool,
+) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, 38.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let painter = ui.painter_at(rect);
+    if enabled && response.hovered() {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(9),
+            if accent {
+                palette.pill_bg
+            } else {
+                palette.hover_bg
+            },
+        );
+    }
+    let color = if !enabled {
+        palette.text_disabled
+    } else if accent {
+        palette.accent_text
+    } else {
+        palette.text
+    };
+    painter.text(
+        Pos2::new(rect.min.x + 14.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.0),
+        color,
+    );
+    if !shortcut.is_empty() {
+        painter.text(
+            Pos2::new(rect.max.x - 14.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            shortcut,
+            theme::font_hint(),
+            palette.text_muted,
+        );
+    }
+    enabled && response.clicked()
+}
+
+/// Esc, or a press outside the menu (and outside its anchor
+/// button, whose own click toggles), dismisses a menu.
+fn menu_dismissed(ui: &egui::Ui, menu_rect: Option<Rect>, anchor: Option<Rect>) -> bool {
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return true;
+    }
+    if ui.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            let in_menu = menu_rect.is_some_and(|rect| rect.contains(pos));
+            let in_anchor = anchor.is_some_and(|rect| rect.contains(pos));
+            return !in_menu && !in_anchor;
+        }
+    }
+    false
 }
 
 /// Star toggle at the address bar's right edge: filled teal
@@ -667,6 +1027,7 @@ fn draw_tab(
     active: bool,
     width: f32,
     actions: &mut Vec<ChromeAction>,
+    menu_request: &mut Option<(TabId, Pos2, Rect)>,
 ) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, theme::TAB_HEIGHT), Sense::click());
@@ -775,7 +1136,17 @@ fn draw_tab(
         close_stroke,
     );
 
-    if response.middle_clicked() {
+    // Right press opens the context menu. (Not
+    // `secondary_clicked`: a fast press+release in one frame
+    // batch can lose the release position.)
+    if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
+        if let Some(pos) = ui
+            .input(|i| i.pointer.interact_pos())
+            .filter(|pos| rect.contains(*pos))
+        {
+            *menu_request = Some((tab.id, pos + Vec2::new(0.0, 6.0), rect));
+        }
+    } else if response.middle_clicked() {
         actions.push(ChromeAction::CloseTab(tab.id));
     } else if response.clicked() {
         let on_close = ui
@@ -937,7 +1308,7 @@ fn draw_favicon_placeholder(
     active: bool,
 ) {
     let rect = Rect::from_center_size(center, Vec2::splat(18.0));
-    if tab.is_new_tab() {
+    if tab.is_internal_page() {
         // The feather mark, simplified: teal tile, white quill.
         painter.rect_filled(rect, CornerRadius::same(5), theme::TEAL);
         let stroke = Stroke::new(1.6, Color32::WHITE);

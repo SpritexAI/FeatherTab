@@ -75,7 +75,12 @@ set in Inter.
       configurable), Ctrl+Shift+S to sleep inactive tabs now,
       pinned tabs exempt, wake on click, real process-tree RAM
       pill in the toolbar
-- [ ] New Tab page and remaining screens
+- [x] New Tab page — greeting, search, shortcuts, Continue and
+      Tab sleep cards, dark/light themes
+- [x] Remaining screens — Settings (`about:settings`), History
+      (`about:history`), Bookmarks (`about:bookmarks`), main and
+      tab context menus, find bar (Ctrl+F), permission prompts
+      (camera/mic/location/notifications, Block by default)
 - [ ] Packaging — .deb, AppImage, CI releases
 
 The full plan, scope and reasoning are in
@@ -100,8 +105,10 @@ feathertab/
 Early development. There is no release yet. The spike proved CEF
 off-screen rendering into an egui texture (see [SPIKE.md](SPIKE.md));
 on that sit the core shell, multi-tab (one CEF browser per tab),
-SQLite history/bookmarks/settings, and tab sleep with a live RAM
-pill. The New Tab page is next. Star the repo to follow
+SQLite history/bookmarks/settings, tab sleep with a live RAM
+pill, the native New Tab page, and the Settings, History and
+Bookmarks screens with menus, find-in-page and permission
+prompts. Packaging is next. Star the repo to follow
 along; issues and discussion are welcome, especially from people who
 also keep too many tabs open.
 
