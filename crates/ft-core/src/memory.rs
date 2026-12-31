@@ -115,7 +115,9 @@ fn scan_processes(root_pid: u32) -> Option<Vec<(u32, u32, u64, String)>> {
     let mut rows = Vec::new();
     let mut root_seen = false;
     for entry in std::fs::read_dir("/proc").ok()? {
-        let entry = entry.ok()?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
