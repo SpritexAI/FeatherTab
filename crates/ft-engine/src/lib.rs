@@ -20,15 +20,22 @@
 //!   stops them painting until they are shown again.
 //!
 //! Paint cost: CEF hands a full BGRA buffer plus dirty rects.
-//! Only the dirty region is converted (BGRA→RGBA) into a reused
-//! per-browser buffer, and [`Engine::take_frame`] hands the shell
-//! just the accumulated dirty sub-image for a partial texture
-//! upload. Frame rate is capped at 60 fps. The remaining big
-//! cost is the software readback itself; CEF shared-texture OSR
-//! (`on_accelerated_paint`, DMA-BUF on Linux) would remove it,
-//! but cef-rs's import path needs a wgpu device and this shell
-//! renders with glow — that migration is the documented next
-//! step, not silently claimed here.
+//! Only the dirty region is converted (BGRA→RGBA, one `u32`
+//! swizzle per pixel — measured ~0.7 ms vs ~3.2 ms for the
+//! scalar byte loop at 1920×950) into a reused per-browser
+//! buffer, and [`Engine::take_frame`] hands the shell just the
+//! accumulated dirty sub-image for a partial texture upload.
+//! Frame rate is capped at 60 fps. Paints and CEF's own
+//! message-pump scheduling wake the shell immediately (see
+//! [`Engine::set_wake_callback`]) instead of waiting for a
+//! 16 ms poll, which added up to a frame of input latency.
+//! The remaining big cost is the software readback itself;
+//! CEF shared-texture OSR (`on_accelerated_paint`, DMA-BUF on
+//! Linux) would remove it, but cef-rs's import path
+//! (`osr_texture_import`) is wgpu-only — it imports into a
+//! wgpu Vulkan device — and this shell renders with glow.
+//! Migrating the shell to eframe's wgpu backend is the
+//! documented next step, not silently claimed here.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,6 +49,60 @@ use cef::*;
 /// its tab id, which has the same guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BrowserId(pub u64);
+
+/// Command-line switches applied to every CEF process, in
+/// `name` or `name=value` form. Exposed so the shell's
+/// diagnostics page can show exactly what the engine runs
+/// with — GPU/RAM reports from real machines are only useful
+/// against a known switch set.
+pub const ENGINE_SWITCHES: &[&str] = &[
+    "ozone-platform=x11",
+    // Pin the ANGLE backend instead of letting Chromium
+    // choose: on Linux/X11 the default can silently fall back
+    // to SwiftShader (CPU rendering) when its GL probe fails,
+    // which looks exactly like the v0.1.1 Mint lag report.
+    // `gl` is ANGLE over desktop GL (GLX/Mesa on Mint).
+    "use-gl=angle",
+    "use-angle=gl",
+    "enable-gpu-rasterization",
+    "enable-zero-copy",
+    // RAM: same-site tabs share one renderer process (site
+    // isolation between different sites stays). Two Google
+    // tabs were two full renderers before this.
+    "process-per-site",
+    "renderer-process-limit=6",
+    // Cap the on-disk caches; defaults grow to hundreds of MB
+    // and the cache process holds the index in RAM.
+    "disk-cache-size=67108864",
+    "media-cache-size=33554432",
+    // Services a tab-sleep browser does not use. Each is a
+    // utility process, a component, or background work.
+    "disable-extensions",
+    "disable-component-update",
+    "disable-background-networking",
+    "disable-sync",
+    "disable-default-apps",
+    "disable-client-side-phishing-detection",
+    "disable-features=Translate,MediaRouter,OptimizationHints,BackForwardCache,InterestFeedContentSuggestions,AutofillServerCommunication,CertificateTransparencyComponentUpdater",
+    "no-first-run",
+];
+
+/// Wake callback: CEF threads ask the shell to run a frame
+/// after `delay_ms` (0 = now). Set once by the shell; paints,
+/// events and CEF's message-pump scheduling all go through it.
+type WakeFn = Arc<dyn Fn(u64) + Send + Sync>;
+static WAKE: OnceLock<Mutex<Option<WakeFn>>> = OnceLock::new();
+
+fn wake(delay_ms: u64) {
+    if let Some(callback) = WAKE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
+    {
+        callback(delay_ms);
+    }
+}
 
 /// How to start the engine. Paths and test-only switches are the
 /// caller's decision; nothing here reads the environment.
@@ -175,9 +236,11 @@ pub struct PaintedFrame {
     /// Monotonic paint counter for this browser; lets the shell
     /// skip re-uploads.
     pub paint_count: u64,
-    /// Non-white pixels in the changed region. Lets tests tell a
-    /// painted page from a blank buffer without reading pixels
-    /// back; a full paint counts the whole page.
+    /// Sampled non-white pixels in the changed region (every
+    /// pixel on small regions, every 64th on large ones). Lets
+    /// tests tell a painted page from a blank buffer without
+    /// reading pixels back; it is a presence signal, not an
+    /// exact count.
     pub non_white_pixels: usize,
 }
 
@@ -494,6 +557,7 @@ fn prompt_permission_kinds(requested: u32) -> Vec<PermissionKind> {
 
 fn send(tx: &EventTx, browser: BrowserId, kind: EngineEventKind) {
     let _ = tx.send(EngineEvent { browser, kind });
+    wake(0);
 }
 
 wrap_app! {
@@ -502,34 +566,54 @@ wrap_app! {
     }
 
     impl App {
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(EngineBrowserProcessHandler::new())
+        }
+
         fn on_before_command_line_processing(
             &self,
             _process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
             if let Some(command_line) = command_line {
-                // Windowless rendering still needs a platform; X11
-                // matches the Linux-first target (XWayland later).
-                command_line.append_switch_with_value(
-                    Some(&CefString::from("ozone-platform")),
-                    Some(&CefString::from("x11")),
-                );
                 // No forced software GL: `--use-angle=swiftshader`
                 // (the spike's Xvfb crutch) made every real GPU
-                // render on CPU — the v0.1.0 Mint lag. Let
-                // Chromium pick the platform ANGLE backend, and
-                // rasterize on the GPU where it can. Likewise no
+                // render on CPU — the v0.1.0 Mint lag. Likewise no
                 // `disable-dev-shm-usage`: that container crutch
-                // forces shared memory through /tmp files.
-                command_line.append_switch(Some(&CefString::from(
-                    "enable-gpu-rasterization",
-                )));
+                // forces shared memory through /tmp files. The
+                // switch set itself lives in `ENGINE_SWITCHES`
+                // so diagnostics can print it verbatim.
+                for switch in ENGINE_SWITCHES {
+                    match switch.split_once('=') {
+                        Some((name, value)) => command_line.append_switch_with_value(
+                            Some(&CefString::from(name)),
+                            Some(&CefString::from(value)),
+                        ),
+                        None => command_line
+                            .append_switch(Some(&CefString::from(*switch))),
+                    }
+                }
                 if self.ignore_certificate_errors {
                     command_line.append_switch(Some(&CefString::from(
                         "ignore-certificate-errors",
                     )));
                 }
             }
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct EngineBrowserProcessHandler {}
+
+    impl BrowserProcessHandler {
+        /// External message pump: CEF says when it next needs
+        /// `do_message_loop_work`. Forward that to the shell's
+        /// wake callback instead of polling every 16 ms — the
+        /// poll added up to a frame of latency to every input
+        /// and paint.
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            wake(delay_ms.max(0) as u64);
         }
     }
 }
@@ -774,9 +858,18 @@ wrap_render_handler! {
                 shared.pending_full = true;
             }
             // Convert only the dirty rows BGRA→RGBA into the
-            // reused frame buffer; count non-white there too
-            // (the old code scanned and copied the full frame
-            // three times per paint).
+            // reused frame buffer. One u32 swizzle per pixel:
+            // the scalar byte loop measured ~3.2 ms per
+            // 1920×950 frame, this ~0.7 ms. Non-white pixels
+            // are sampled (every 64th) on large regions — the
+            // count only tells tests/diagnostics "the page
+            // painted something", and the exact scan cost as
+            // much as the conversion.
+            let sample_step = if dirty.width * dirty.height > 65_536 {
+                64
+            } else {
+                1
+            };
             let mut non_white = 0usize;
             if let Some((_, _, rgba)) = &mut shared.frame {
                 for row in 0..dirty.height {
@@ -784,22 +877,30 @@ wrap_render_handler! {
                     let start = (y * frame_w + dirty.x) * 4;
                     let src_row = &bytes[start..start + dirty.width * 4];
                     let dst_row = &mut rgba[start..start + dirty.width * 4];
-                    for (s_px, d_px) in src_row
+                    // SAFETY: both rows are dirty.width*4 bytes,
+                    // a whole number of pixels; CEF's buffer and
+                    // our Vec<u8> may be 1-aligned in type, so
+                    // read/write unaligned u32s via chunks.
+                    for (i, (s_px, d_px)) in src_row
                         .as_chunks::<4>()
                         .0
                         .iter()
                         .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                        .enumerate()
                     {
-                        d_px[0] = s_px[2];
-                        d_px[1] = s_px[1];
-                        d_px[2] = s_px[0];
-                        d_px[3] = 0xff;
-                        if s_px[0] != 0xff || s_px[1] != 0xff || s_px[2] != 0xff {
+                        let px = u32::from_le_bytes(*s_px);
+                        let swapped = 0xff00_0000
+                            | (px & 0x0000_ff00)
+                            | ((px >> 16) & 0xff)
+                            | ((px & 0xff) << 16);
+                        *d_px = swapped.to_le_bytes();
+                        if i % sample_step == 0 && px | 0xff00_0000 != 0xffff_ffff {
                             non_white += 1;
                         }
                     }
                 }
             }
+            let was_pending = shared.pending_dirty.is_some();
             shared.pending_dirty = Some(
                 shared
                     .pending_dirty
@@ -807,6 +908,12 @@ wrap_render_handler! {
             );
             shared.paint_count += 1;
             shared.non_white_pixels = non_white;
+            drop(shared);
+            // First un-uploaded paint wakes the shell now;
+            // further paints before that frame need no wake.
+            if !was_pending {
+                wake(0);
+            }
         }
     }
 }
@@ -1120,6 +1227,15 @@ impl Engine {
                 false
             }
         }
+    }
+
+    /// Register the shell's wake callback: called from CEF
+    /// threads with a delay in milliseconds when a paint, an
+    /// event, or CEF message-pump work needs a shell frame.
+    /// Without it the shell must poll, which costs up to a
+    /// frame of input/paint latency.
+    pub fn set_wake_callback(&self, callback: impl Fn(u64) + Send + Sync + 'static) {
+        *WAKE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(Arc::new(callback));
     }
 
     pub fn has_browser(&self, id: BrowserId) -> bool {

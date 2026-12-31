@@ -15,6 +15,7 @@ eframe.workspace = true
 raw-window-handle.workspace = true
 winit.workspace = true
 libc.workspace = true
+glow.workspace = true
 ft-core = { path = "../ft-core" }
 ft-engine = { path = "../ft-engine" }
 ft-ui = { path = "../ft-ui" }
