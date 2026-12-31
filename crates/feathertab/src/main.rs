@@ -184,6 +184,7 @@ struct Shell {
     /// Last frame's paint stats, for the marker file.
     last_paint: (u64, usize),
     last_marker_key: String,
+    last_marker_paints: u64,
     /// Shell GL identity for diagnostics/startup log. A
     /// SwiftShader/llvmpipe string here means the shell itself
     /// renders on CPU, whatever CEF does.
@@ -201,6 +202,19 @@ struct Shell {
     /// Last mouse position forwarded to the page; unchanged
     /// hovers are not re-sent every frame.
     last_mouse_pos: Option<(i32, i32)>,
+    /// Paint-upload intervals (ms, activity only) for the
+    /// diagnostics p50/p95 — the smoothness numbers.
+    paint_intervals_ms: VecDeque<f32>,
+    last_upload_at: Option<std::time::Instant>,
+    /// Paints CEF produced that were coalesced into a later
+    /// upload instead of being presented (paint_count gaps).
+    coalesced_paints: u64,
+    last_uploaded_paint_count: u64,
+    /// Input-to-paint latency samples (ms): wheel/click/key
+    /// forwarded -> next paint uploaded.
+    input_latencies_ms: VecDeque<f32>,
+    pending_input_at: Option<std::time::Instant>,
+    last_input_at: Option<std::time::Instant>,
 }
 
 impl Shell {
@@ -368,6 +382,7 @@ impl Shell {
             browser_retry_at: HashMap::new(),
             last_paint: (0, 0),
             last_marker_key: String::new(),
+            last_marker_paints: 0,
             gl_renderer,
             gl_vendor,
             gl_version,
@@ -377,6 +392,13 @@ impl Shell {
             last_frame_at: None,
             processes: Vec::new(),
             last_mouse_pos: None,
+            paint_intervals_ms: VecDeque::new(),
+            last_upload_at: None,
+            coalesced_paints: 0,
+            last_uploaded_paint_count: 0,
+            input_latencies_ms: VecDeque::new(),
+            pending_input_at: None,
+            last_input_at: None,
         }
     }
 
@@ -1288,6 +1310,14 @@ impl Shell {
         }
     }
 
+    fn note_input(&mut self) {
+        let now = std::time::Instant::now();
+        self.last_input_at = Some(now);
+        if self.pending_input_at.is_none() {
+            self.pending_input_at = Some(now);
+        }
+    }
+
     /// Drop paint-upload timestamps older than a second, so
     /// the diagnostics paint rate decays to 0 when painting
     /// stops instead of freezing at the last nonzero value.
@@ -1307,9 +1337,37 @@ impl Shell {
             return;
         };
         self.last_paint = (frame.paint_count, frame.non_white_pixels);
-        self.last_paint_at = Some(std::time::Instant::now());
-        self.paint_uploads.push_back(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.last_paint_at = Some(now);
+        self.paint_uploads.push_back(now);
         self.prune_paint_uploads();
+        if let Some(prev) = self.last_upload_at {
+            let interval = now.duration_since(prev).as_secs_f32() * 1000.0;
+            // Only activity intervals describe smoothness; an
+            // idle gap before this paint is not judder.
+            if interval < 100.0 {
+                self.paint_intervals_ms.push_back(interval);
+                while self.paint_intervals_ms.len() > 240 {
+                    self.paint_intervals_ms.pop_front();
+                }
+            }
+        }
+        self.last_upload_at = Some(now);
+        if self.last_uploaded_paint_count > 0
+            && frame.paint_count > self.last_uploaded_paint_count + 1
+        {
+            self.coalesced_paints += frame.paint_count - self.last_uploaded_paint_count - 1;
+        }
+        self.last_uploaded_paint_count = frame.paint_count;
+        if let Some(input_at) = self.pending_input_at.take() {
+            let latency = now.duration_since(input_at).as_secs_f32() * 1000.0;
+            if latency < 1000.0 {
+                self.input_latencies_ms.push_back(latency);
+                while self.input_latencies_ms.len() > 120 {
+                    self.input_latencies_ms.pop_front();
+                }
+            }
+        }
         // Alpha is forced opaque in the engine, so premultiplied
         // == unmultiplied here; the unmultiplied constructor
         // runs per-pixel premultiply math (~ms at 1080p).
@@ -1379,16 +1437,22 @@ impl Shell {
             active.url,
             active.display_title(),
         );
-        if key != self.last_marker_key {
+        if key != self.last_marker_key || self.last_paint.0 != self.last_marker_paints {
             self.last_marker_key = key.clone();
+            self.last_marker_paints = self.last_paint.0;
             let _ = std::fs::write(
                 path,
                 format!(
-                    "{key} paints={} non_white={} paint_fps={} upload_ms={:.2} gl={}\n",
+                    "{key} paints={} non_white={} paint_fps={} upload_ms={:.2} paint_p50_ms={:.1} paint_p95_ms={:.1} coalesced={} input_p50_ms={:.1} input_p95_ms={:.1} gl={}\n",
                     self.last_paint.0,
                     self.last_paint.1,
                     self.paint_uploads.len(),
                     self.upload_ms,
+                    percentile(&self.paint_intervals_ms, 50.0),
+                    percentile(&self.paint_intervals_ms, 95.0),
+                    self.coalesced_paints,
+                    percentile(&self.input_latencies_ms, 50.0),
+                    percentile(&self.input_latencies_ms, 95.0),
                     self.gl_renderer
                 ),
             );
@@ -1589,6 +1653,7 @@ impl Shell {
                         1
                     };
                     self.page_buttons_down[index] = true;
+                    self.note_input();
                     self.engine
                         .mouse_click(active, x, y, engine_button, false, clicks, modifiers);
                 }
@@ -1634,6 +1699,7 @@ impl Shell {
             if scroll != egui::Vec2::ZERO {
                 if let Some(pos) = response.hover_pos() {
                     let (x, y) = to_view(pos);
+                    self.note_input();
                     self.engine.mouse_wheel(
                         active,
                         x,
@@ -1652,6 +1718,9 @@ impl Shell {
     }
 
     fn forward_keyboard(&mut self, ui: &egui::Ui, modifiers: Modifiers) {
+        if ui.input(|i| !i.events.is_empty()) {
+            self.note_input();
+        }
         let active = self.active_browser();
         let events = ui.input(|i| i.events.clone());
         for event in events {
@@ -1743,12 +1812,26 @@ impl eframe::App for Shell {
             || self
                 .last_paint_at
                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
+            || self
+                .last_input_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
             || ctx.input(|i| !i.events.is_empty());
-        ctx.request_repaint_after(std::time::Duration::from_millis(if active {
-            50
+        if active && !self.tabs.active().is_internal_page() {
+            // Vsync-paced frames while the page is active: each
+            // shell frame ends by asking CEF for the next frame
+            // (external begin frame), so presentation intervals
+            // lock to the display instead of drifting against
+            // CEF's own timer. Idle pages fall back to the
+            // 250 ms heartbeat below, which also restarts
+            // animation that begins without input.
+            ctx.request_repaint();
         } else {
-            250
-        }));
+            ctx.request_repaint_after(std::time::Duration::from_millis(if active {
+                50
+            } else {
+                250
+            }));
+        }
         // Frame *work* time is measured at the end of this
         // update (see `note_frame_work` calls on the return
         // paths); the interval between updates would mostly
@@ -1884,6 +1967,12 @@ impl eframe::App for Shell {
                     asleep_count: self.tabs.asleep_count(),
                     ram_bytes: self.ram_bytes,
                     processes: &self.processes,
+                    paint_p50_ms: percentile(&self.paint_intervals_ms, 50.0),
+                    paint_p95_ms: percentile(&self.paint_intervals_ms, 95.0),
+                    coalesced_paints: self.coalesced_paints,
+                    input_p50_ms: percentile(&self.input_latencies_ms, 50.0),
+                    input_p95_ms: percentile(&self.input_latencies_ms, 95.0),
+                    external_begin_frame: self.engine.external_begin_frame(),
                 };
                 show_diagnostics(ui, rect, &data);
                 self.note_frame_work();
@@ -1926,8 +2015,22 @@ impl eframe::App for Shell {
             let actions = self.find_bar.show(ui, rect, self.palette);
             self.run_find_actions(actions);
         }
+        // After input forwarding, ask CEF for the next frame:
+        // this vsync's input is in the frame CEF produces next.
+        self.engine.begin_frame(self.active_browser());
         self.note_frame_work();
     }
+}
+
+/// Nearest-rank percentile of recent samples; 0 when empty.
+fn percentile(samples: &VecDeque<f32>, pct: f32) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted: Vec<f32> = samples.iter().copied().collect();
+    sorted.sort_by(f32::total_cmp);
+    let rank = ((pct / 100.0) * sorted.len() as f32).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
 /// Unix seconds for history/bookmark timestamps.
@@ -2106,6 +2209,11 @@ fn engine_config() -> EngineConfig {
         // Test environments behind a TLS-intercepting proxy only.
         ignore_certificate_errors: std::env::var("FEATHERTAB_IGNORE_CERT_ERRORS").as_deref()
             == Ok("1"),
+        // A/B measurement overrides; defaults are the product
+        // behaviour (external begin frame on, zygote on).
+        external_begin_frame: std::env::var("FEATHERTAB_EXTERNAL_BEGIN_FRAME").as_deref()
+            != Ok("0"),
+        no_zygote: std::env::var("FEATHERTAB_NO_ZYGOTE").as_deref() == Ok("1"),
     }
 }
 

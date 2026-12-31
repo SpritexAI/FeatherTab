@@ -1428,6 +1428,17 @@ pub struct DiagnosticsData<'a> {
     pub ram_bytes: Option<u64>,
     /// (role, bytes) per process, largest first.
     pub processes: &'a [(String, u64)],
+    /// Paint-upload interval percentiles during activity, ms.
+    /// Even ~16.7 ms at p50/p95 is vsync-locked; a wide gap
+    /// is judder.
+    pub paint_p50_ms: f32,
+    pub paint_p95_ms: f32,
+    /// Paints coalesced away before presentation.
+    pub coalesced_paints: u64,
+    /// Input-to-paint latency percentiles, ms.
+    pub input_p50_ms: f32,
+    pub input_p95_ms: f32,
+    pub external_begin_frame: bool,
 }
 
 pub fn show_diagnostics(ui: &mut egui::Ui, rect: Rect, data: &DiagnosticsData<'_>) {
@@ -1472,6 +1483,26 @@ pub fn show_diagnostics(ui: &mut egui::Ui, rect: Rect, data: &DiagnosticsData<'_
             );
             line(ui, "Shell frame work", format!("{:.2} ms", data.frame_ms));
             line(ui, "Paint upload", format!("{:.2} ms", data.upload_ms));
+            line(
+                ui,
+                "Paint interval p50/p95",
+                format!("{:.1} / {:.1} ms", data.paint_p50_ms, data.paint_p95_ms),
+            );
+            line(
+                ui,
+                "Input-to-paint p50/p95",
+                format!("{:.1} / {:.1} ms", data.input_p50_ms, data.input_p95_ms),
+            );
+            line(ui, "Coalesced paints", format!("{}", data.coalesced_paints));
+            line(
+                ui,
+                "Frame pacing",
+                if data.external_begin_frame {
+                    "external begin frame (shell vsync)".to_owned()
+                } else {
+                    "CEF internal timer".to_owned()
+                },
+            );
             line(
                 ui,
                 "Tabs",
