@@ -64,18 +64,20 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use ft_core::{
-    default_db_path, greeting_line, permission_prompt_text, process_tree_memory_bytes,
-    select_recent, select_shortcuts, Bookmark, HistoryEntry, InternalPage, PermissionKind,
-    SearchEngine, Settings, Shortcut, SleepPolicy, Store, Suggestion, TabId, Tabs, NEW_TAB_URL,
+    default_db_path, greeting_line, permission_prompt_text, process_tree_breakdown,
+    process_tree_memory_bytes, select_recent, select_shortcuts, Bookmark, HistoryEntry,
+    InternalPage, PermissionKind, SearchEngine, Settings, Shortcut, SleepPolicy, Store, Suggestion,
+    TabId, Tabs, NEW_TAB_URL,
 };
 use ft_engine::{
     BrowserId, Engine, EngineConfig, EngineEventKind, Modifiers, MouseButton, PermissionDecision,
-    PermissionKind as EnginePermissionKind,
+    PermissionKind as EnginePermissionKind, ENGINE_SWITCHES,
 };
 use ft_ui::{
-    show_permission_prompt, theme, BookmarksAction, BookmarksData, BookmarksPage, Chrome,
-    ChromeAction, ChromeData, FindAction, FindBar, HistoryAction, HistoryData, HistoryPage, NewTab,
-    NewTabAction, NewTabData, PermissionAction, SettingsAction, SettingsData, SettingsPage,
+    show_diagnostics, show_permission_prompt, theme, BookmarksAction, BookmarksData, BookmarksPage,
+    Chrome, ChromeAction, ChromeData, DiagnosticsData, FindAction, FindBar, HistoryAction,
+    HistoryData, HistoryPage, NewTab, NewTabAction, NewTabData, PermissionAction, SettingsAction,
+    SettingsData, SettingsPage,
 };
 
 /// Shown in the main menu and Settings → About.
@@ -182,6 +184,23 @@ struct Shell {
     /// Last frame's paint stats, for the marker file.
     last_paint: (u64, usize),
     last_marker_key: String,
+    /// Shell GL identity for diagnostics/startup log. A
+    /// SwiftShader/llvmpipe string here means the shell itself
+    /// renders on CPU, whatever CEF does.
+    gl_renderer: String,
+    gl_vendor: String,
+    gl_version: String,
+    /// Upload timestamps in the last second (paint rate) and
+    /// exponential averages for the diagnostics page.
+    paint_uploads: VecDeque<std::time::Instant>,
+    frame_ms: f32,
+    upload_ms: f32,
+    last_frame_at: Option<std::time::Instant>,
+    /// Per-process PSS rows, refreshed with the RAM sample.
+    processes: Vec<(String, u64)>,
+    /// Last mouse position forwarded to the page; unchanged
+    /// hovers are not re-sent every frame.
+    last_mouse_pos: Option<(i32, i32)>,
 }
 
 impl Shell {
@@ -191,6 +210,34 @@ impl Shell {
         start_url: String,
         start_urls: Vec<String>,
     ) -> Self {
+        // Wake-on-paint: CEF threads request a shell frame the
+        // moment a paint/event/pump-work is ready, instead of
+        // the shell polling every 16 ms (up to a frame of
+        // latency on every input).
+        let wake_ctx = cc.egui_ctx.clone();
+        engine.set_wake_callback(move |delay_ms| {
+            wake_ctx.request_repaint_after(std::time::Duration::from_millis(delay_ms));
+        });
+        let (gl_renderer, gl_vendor, gl_version) = match &cc.gl {
+            Some(gl) => {
+                use glow::HasContext as _;
+                // SAFETY: reading GL identity strings on the
+                // thread that owns the context, during creation.
+                unsafe {
+                    (
+                        gl.get_parameter_string(glow::RENDERER),
+                        gl.get_parameter_string(glow::VENDOR),
+                        gl.get_parameter_string(glow::VERSION),
+                    )
+                }
+            }
+            None => (
+                "unavailable".to_owned(),
+                "unavailable".to_owned(),
+                "unavailable".to_owned(),
+            ),
+        };
+        eprintln!("[feathertab] shell GL renderer: {gl_renderer} ({gl_vendor}, {gl_version})");
         let parent_xid = cc.winit_window().and_then(|window| {
             let handle = window.window_handle().ok()?;
             match handle.as_raw() {
@@ -321,6 +368,15 @@ impl Shell {
             browser_retry_at: HashMap::new(),
             last_paint: (0, 0),
             last_marker_key: String::new(),
+            gl_renderer,
+            gl_vendor,
+            gl_version,
+            paint_uploads: VecDeque::new(),
+            frame_ms: 0.0,
+            upload_ms: 0.0,
+            last_frame_at: None,
+            processes: Vec::new(),
+            last_mouse_pos: None,
         }
     }
 
@@ -366,6 +422,7 @@ impl Shell {
         self.engine.show_browser(BrowserId(active_id.0));
         self.texture = None;
         self.page_buttons_down = [false; 3];
+        self.last_mouse_pos = None;
         self.chrome
             .force_sync_address(&self.tabs.active().url.clone());
         self.chrome.close_menus();
@@ -546,6 +603,12 @@ impl Shell {
         if due {
             self.last_ram_sample = Some(std::time::Instant::now());
             self.ram_bytes = process_tree_memory_bytes(std::process::id());
+            if let Some(rows) = process_tree_breakdown(std::process::id()) {
+                self.processes = rows
+                    .into_iter()
+                    .map(|row| (format!("{} (pid {})", row.role, row.pid), row.bytes))
+                    .collect();
+            }
         }
     }
 
@@ -1210,13 +1273,25 @@ impl Shell {
     }
 
     fn upload_frame(&mut self, ctx: &egui::Context) {
+        let started = std::time::Instant::now();
         let Some(frame) = self.engine.take_frame(self.active_browser()) else {
             return;
         };
         self.last_paint = (frame.paint_count, frame.non_white_pixels);
         self.last_paint_at = Some(std::time::Instant::now());
+        self.paint_uploads.push_back(std::time::Instant::now());
+        while self
+            .paint_uploads
+            .front()
+            .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(1))
+        {
+            self.paint_uploads.pop_front();
+        }
+        // Alpha is forced opaque in the engine, so premultiplied
+        // == unmultiplied here; the unmultiplied constructor
+        // runs per-pixel premultiply math (~ms at 1080p).
         let image =
-            egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.rgba);
         let same_size = self.texture_size == Some((frame.full_width, frame.full_height));
         match &mut self.texture {
             // Partial upload: only the dirty region crosses to
@@ -1234,6 +1309,12 @@ impl Shell {
                 self.texture_size = Some((frame.full_width, frame.full_height));
             }
         }
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        self.upload_ms = if self.upload_ms == 0.0 {
+            ms
+        } else {
+            self.upload_ms * 0.9 + ms * 0.1
+        };
     }
 
     /// Test hook: keep `FEATHERTAB_MARKER` describing the current
@@ -1280,8 +1361,12 @@ impl Shell {
             let _ = std::fs::write(
                 path,
                 format!(
-                    "{key} paints={} non_white={}\n",
-                    self.last_paint.0, self.last_paint.1
+                    "{key} paints={} non_white={} paint_fps={} upload_ms={:.2} gl={}\n",
+                    self.last_paint.0,
+                    self.last_paint.1,
+                    self.paint_uploads.len(),
+                    self.upload_ms,
+                    self.gl_renderer
                 ),
             );
         }
@@ -1450,7 +1535,12 @@ impl Shell {
 
         if let Some(pos) = response.hover_pos() {
             let (x, y) = to_view(pos);
-            self.engine.mouse_move(active, x, y, modifiers);
+            // Coalesce: a still hover re-sent every frame is a
+            // CEF input event (and a page mousemove) per frame.
+            if self.last_mouse_pos != Some((x, y)) {
+                self.last_mouse_pos = Some((x, y));
+                self.engine.mouse_move(active, x, y, modifiers);
+            }
         }
         for (index, (button, engine_button)) in [
             (egui::PointerButton::Primary, MouseButton::Left),
@@ -1498,7 +1588,26 @@ impl Shell {
             }
         }
         if response.hovered() && !overlay {
-            let scroll = ui.input(|i| i.smooth_scroll_delta);
+            // Raw wheel events, not egui's smoothed delta:
+            // Chromium does its own scroll animation, and
+            // egui smoothing on top adds visible lag. One
+            // coalesced CEF wheel event per frame.
+            let mut scroll = egui::Vec2::ZERO;
+            ui.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                        let scale = match unit {
+                            egui::MouseWheelUnit::Line => 48.0,
+                            egui::MouseWheelUnit::Page => rect.height(),
+                            egui::MouseWheelUnit::Point => 1.0,
+                        };
+                        scroll += *delta * scale;
+                    }
+                }
+            });
+            if scroll == egui::Vec2::ZERO {
+                scroll = ui.input(|i| i.smooth_scroll_delta);
+            }
             if scroll != egui::Vec2::ZERO {
                 if let Some(pos) = response.hover_pos() {
                     let (x, y) = to_view(pos);
@@ -1602,6 +1711,10 @@ impl eframe::App for Shell {
         // painting, or receiving input; slow (4 fps, still
         // enough for the 1 s RAM sample and CEF timers) when
         // idle. Input itself wakes egui immediately via winit.
+        // Paints/events/CEF pump work wake us immediately via
+        // the engine wake callback; this timer is only a
+        // fallback (RAM sample, sleep clock), so it no longer
+        // needs to poll at frame rate.
         let active = self.frames < 60
             || self.tabs.active().loading
             || self
@@ -1609,10 +1722,21 @@ impl eframe::App for Shell {
                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
             || ctx.input(|i| !i.events.is_empty());
         ctx.request_repaint_after(std::time::Duration::from_millis(if active {
-            16
+            50
         } else {
             250
         }));
+        if let Some(at) = self.last_frame_at {
+            let ms = at.elapsed().as_secs_f32() * 1000.0;
+            if ms < 1000.0 {
+                self.frame_ms = if self.frame_ms == 0.0 {
+                    ms
+                } else {
+                    self.frame_ms * 0.9 + ms * 0.1
+                };
+            }
+        }
+        self.last_frame_at = Some(std::time::Instant::now());
 
         if self.frames == 0 {
             self.sync_window_title(&ctx);
@@ -1721,6 +1845,25 @@ impl eframe::App for Shell {
                 };
                 let actions = self.bookmarks_page.show(ui, rect, &data);
                 self.run_bookmarks_actions(&ctx, actions);
+                return;
+            }
+            Some(InternalPage::Diagnostics) => {
+                let data = DiagnosticsData {
+                    palette: self.palette,
+                    version: VERSION,
+                    gl_renderer: &self.gl_renderer,
+                    gl_vendor: &self.gl_vendor,
+                    gl_version: &self.gl_version,
+                    engine_switches: ENGINE_SWITCHES,
+                    paint_fps: self.paint_uploads.len() as f32,
+                    frame_ms: self.frame_ms,
+                    upload_ms: self.upload_ms,
+                    tab_count: self.tabs.len(),
+                    asleep_count: self.tabs.asleep_count(),
+                    ram_bytes: self.ram_bytes,
+                    processes: &self.processes,
+                };
+                show_diagnostics(ui, rect, &data);
                 return;
             }
             None => {}

@@ -18,7 +18,7 @@ mod storage;
 mod tab;
 
 pub use address::{resolve_address_input, resolve_input, AddressAction, SearchEngine};
-pub use memory::{format_memory, process_tree_memory_bytes};
+pub use memory::{format_memory, process_tree_breakdown, process_tree_memory_bytes, ProcessMemory};
 pub use new_tab::{
     display_host, format_relative_time, greeting_line, select_recent, select_shortcuts, Shortcut,
 };
@@ -31,6 +31,6 @@ pub use storage::{
     Store, StoreError, Suggestion, SuggestionSource,
 };
 pub use tab::{
-    CloseOutcome, InternalPage, SleepPolicy, Tab, TabId, Tabs, BOOKMARKS_URL, HISTORY_URL,
-    NEW_TAB_URL, SETTINGS_URL,
+    CloseOutcome, InternalPage, SleepPolicy, Tab, TabId, Tabs, BOOKMARKS_URL, DIAGNOSTICS_URL,
+    HISTORY_URL, NEW_TAB_URL, SETTINGS_URL,
 };

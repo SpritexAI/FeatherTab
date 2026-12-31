@@ -1399,3 +1399,120 @@ pub fn show_permission_prompt(
     }
     action
 }
+
+// ----------------------------------------------------------------
+// Diagnostics (about:diagnostics)
+// ----------------------------------------------------------------
+
+/// Everything the diagnostics page prints, supplied by the
+/// shell. Plain strings/numbers: the shell owns the engine,
+/// the GL context and the clocks.
+pub struct DiagnosticsData<'a> {
+    pub palette: Palette,
+    pub version: &'a str,
+    /// Shell GL renderer/vendor/version (glow). If this says
+    /// SwiftShader/llvmpipe, the shell itself is on CPU.
+    pub gl_renderer: &'a str,
+    pub gl_vendor: &'a str,
+    pub gl_version: &'a str,
+    /// Engine switch set, verbatim (`ENGINE_SWITCHES`).
+    pub engine_switches: &'a [&'a str],
+    /// Paints uploaded in the last second (active tab).
+    pub paint_fps: f32,
+    /// Mean shell frame time over recent frames, ms.
+    pub frame_ms: f32,
+    /// Mean paint upload (convert + texture) time, ms.
+    pub upload_ms: f32,
+    pub tab_count: usize,
+    pub asleep_count: usize,
+    pub ram_bytes: Option<u64>,
+    /// (role, bytes) per process, largest first.
+    pub processes: &'a [(String, u64)],
+}
+
+pub fn show_diagnostics(ui: &mut egui::Ui, rect: Rect, data: &DiagnosticsData<'_>) {
+    let palette = data.palette;
+    let column = page_column(ui, rect, palette);
+    let painter = ui.painter_at(column);
+    page_title(
+        &painter,
+        palette,
+        column.min.x,
+        column.min.y + 18.0,
+        "Diagnostics",
+    );
+    let body = Rect::from_min_max(Pos2::new(column.min.x, column.min.y + 58.0), column.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    egui::ScrollArea::vertical()
+        .id_salt("ft-diagnostics-scroll")
+        .show(&mut child, |ui| {
+            let line = |ui: &mut egui::Ui, label: &str, value: String| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(label)
+                            .font(FontId::proportional(14.0))
+                            .color(palette.text_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(value)
+                            .font(FontId::monospace(13.5))
+                            .color(palette.text),
+                    );
+                });
+                ui.add_space(3.0);
+            };
+            line(ui, "Version", data.version.to_owned());
+            line(ui, "GL renderer (shell)", data.gl_renderer.to_owned());
+            line(ui, "GL vendor", data.gl_vendor.to_owned());
+            line(ui, "GL version", data.gl_version.to_owned());
+            line(
+                ui,
+                "Paint rate (active tab)",
+                format!("{:.1} paints/s", data.paint_fps),
+            );
+            line(ui, "Shell frame", format!("{:.2} ms", data.frame_ms));
+            line(ui, "Paint upload", format!("{:.2} ms", data.upload_ms));
+            line(
+                ui,
+                "Tabs",
+                format!("{} open, {} asleep", data.tab_count, data.asleep_count),
+            );
+            line(
+                ui,
+                "Memory (process-tree PSS)",
+                data.ram_bytes
+                    .map_or_else(|| "unavailable".to_owned(), format_memory),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Processes (PSS, largest first)")
+                    .font(FontId::proportional(15.0))
+                    .color(palette.text),
+            );
+            ui.add_space(4.0);
+            for (role, bytes) in data.processes {
+                line(ui, role, format_memory(*bytes));
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Engine switches")
+                    .font(FontId::proportional(15.0))
+                    .color(palette.text),
+            );
+            ui.add_space(4.0);
+            for switch in data.engine_switches {
+                line(ui, "", format!("--{switch}"));
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Screenshot this page for a lag or RAM report: the GL renderer \
+                     line says whether the GPU is really in use (SwiftShader or \
+                     llvmpipe means CPU rendering), and the process list says \
+                     which Chromium process holds the memory.",
+                )
+                .font(theme::font_hint())
+                .color(palette.text_muted),
+            );
+        });
+}

@@ -76,12 +76,42 @@ pub fn tree_memory_bytes(rows: &[(u32, u32, u64)], root_pid: u32) -> u64 {
     total
 }
 
-/// PSS of `root_pid` and all its descendants, from `/proc`
-/// (per-process RSS fallback when `smaps_rollup` is
-/// unreadable). `None` when `/proc` is unavailable (non-Linux)
-/// or the root process itself cannot be read — the pill then
-/// shows only the asleep count rather than a made-up number.
-pub fn process_tree_memory_bytes(root_pid: u32) -> Option<u64> {
+/// One process in the tree, for the diagnostics page: which
+/// Chromium role it is and its PSS. The pill total is the sum
+/// of these rows — diagnostics exists so a "1.2 GB, 2 tabs"
+/// report can say *which* processes hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessMemory {
+    pub pid: u32,
+    /// `browser (shell)`, `renderer`, `gpu`, `utility: network`,
+    /// `zygote`, … from the CEF `--type=` argument.
+    pub role: String,
+    pub bytes: u64,
+}
+
+/// Role label from a NUL-separated `/proc/<pid>/cmdline`.
+/// Pure, so the labelling is testable without `/proc`.
+pub fn process_role(cmdline: &[u8], is_root: bool) -> String {
+    if is_root {
+        return "browser (shell)".to_owned();
+    }
+    let text = String::from_utf8_lossy(cmdline);
+    let mut role = "child".to_owned();
+    for arg in text.split('\0') {
+        if let Some(kind) = arg.strip_prefix("--type=") {
+            role = kind.to_owned();
+        }
+        if let Some(sub) = arg.strip_prefix("--utility-sub-type=") {
+            let short = sub.rsplit('.').next().unwrap_or(sub);
+            role = format!("utility: {}", short.to_ascii_lowercase());
+        }
+    }
+    role
+}
+
+/// Scan `/proc` once: (pid, ppid, bytes, role) for every
+/// readable process. `None` when `/proc` is unavailable.
+fn scan_processes(root_pid: u32) -> Option<Vec<(u32, u32, u64, String)>> {
     let mut rows = Vec::new();
     let mut root_seen = false;
     for entry in std::fs::read_dir("/proc").ok()? {
@@ -109,9 +139,61 @@ pub fn process_tree_memory_bytes(root_pid: u32) -> Option<u64> {
         if pid == root_pid {
             root_seen = true;
         }
-        rows.push((pid, ppid, bytes));
+        let cmdline = std::fs::read(base.join("cmdline")).unwrap_or_default();
+        let role = process_role(&cmdline, pid == root_pid);
+        rows.push((pid, ppid, bytes, role));
     }
-    root_seen.then(|| tree_memory_bytes(&rows, root_pid))
+    root_seen.then_some(rows)
+}
+
+/// PSS of `root_pid` and all its descendants, from `/proc`
+/// (per-process RSS fallback when `smaps_rollup` is
+/// unreadable). `None` when `/proc` is unavailable (non-Linux)
+/// or the root process itself cannot be read — the pill then
+/// shows only the asleep count rather than a made-up number.
+/// Includes the shell itself and every CEF child (GPU,
+/// renderer, utility, zygote): nothing is double-counted
+/// because PSS apportions shared pages.
+pub fn process_tree_memory_bytes(root_pid: u32) -> Option<u64> {
+    let rows = scan_processes(root_pid)?;
+    let triples: Vec<(u32, u32, u64)> = rows
+        .iter()
+        .map(|&(pid, ppid, bytes, _)| (pid, ppid, bytes))
+        .collect();
+    Some(tree_memory_bytes(&triples, root_pid))
+}
+
+/// Per-process PSS breakdown of the tree, largest first, for
+/// the diagnostics page. Sums to
+/// [`process_tree_memory_bytes`] (same scan, same tree walk).
+pub fn process_tree_breakdown(root_pid: u32) -> Option<Vec<ProcessMemory>> {
+    let rows = scan_processes(root_pid)?;
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut by_pid: HashMap<u32, (u64, String)> = HashMap::new();
+    for (pid, ppid, bytes, role) in rows {
+        children.entry(ppid).or_default().push(pid);
+        by_pid.insert(pid, (bytes, role));
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut stack = vec![root_pid];
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some((bytes, role)) = by_pid.get(&pid) {
+            out.push(ProcessMemory {
+                pid,
+                role: role.clone(),
+                bytes: *bytes,
+            });
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    out.sort_by_key(|row| std::cmp::Reverse(row.bytes));
+    Some(out)
 }
 
 /// Pill label for a byte count: whole MB under a gigabyte,
@@ -174,6 +256,23 @@ mod tests {
         // Duplicate row for one pid counts once.
         let dup = [(10, 1, 100), (10, 1, 100), (11, 10, 50)];
         assert_eq!(tree_memory_bytes(&dup, 10), 150);
+    }
+
+    #[test]
+    fn process_role_labels_cef_children() {
+        assert_eq!(process_role(b"feathertab\0", true), "browser (shell)");
+        assert_eq!(
+            process_role(b"feathertab\0--type=renderer\0--lang=en\0", false),
+            "renderer"
+        );
+        assert_eq!(
+            process_role(
+                b"exe\0--type=utility\0--utility-sub-type=network.mojom.NetworkService\0",
+                false
+            ),
+            "utility: networkservice"
+        );
+        assert_eq!(process_role(b"", false), "child");
     }
 
     #[test]

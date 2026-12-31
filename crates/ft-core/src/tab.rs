@@ -31,6 +31,10 @@ pub const SETTINGS_URL: &str = "about:settings";
 pub const HISTORY_URL: &str = "about:history";
 /// Native Bookmarks manager (design 11), rendered by the shell.
 pub const BOOKMARKS_URL: &str = "about:bookmarks";
+/// Native Diagnostics page: GPU renderer, paint rate, frame
+/// time, per-process PSS and the engine switch set — what a
+/// lag/RAM report from a real machine needs to be actionable.
+pub const DIAGNOSTICS_URL: &str = "about:diagnostics";
 
 /// A page FeatherTab renders itself instead of in CEF. Internal
 /// pages have no browser and no renderer RAM, like the New Tab
@@ -41,6 +45,7 @@ pub enum InternalPage {
     Settings,
     History,
     Bookmarks,
+    Diagnostics,
 }
 
 impl InternalPage {
@@ -58,6 +63,7 @@ impl InternalPage {
             "settings" => Some(Self::Settings),
             "history" => Some(Self::History),
             "bookmarks" => Some(Self::Bookmarks),
+            "diagnostics" => Some(Self::Diagnostics),
             _ => None,
         }
     }
@@ -69,6 +75,7 @@ impl InternalPage {
             Self::Settings => SETTINGS_URL,
             Self::History => HISTORY_URL,
             Self::Bookmarks => BOOKMARKS_URL,
+            Self::Diagnostics => DIAGNOSTICS_URL,
         }
     }
 
@@ -79,6 +86,7 @@ impl InternalPage {
             Self::Settings => "Settings",
             Self::History => "History",
             Self::Bookmarks => "Bookmarks",
+            Self::Diagnostics => "Diagnostics",
         }
     }
 }
@@ -1066,6 +1074,7 @@ mod tests {
             InternalPage::Settings,
             InternalPage::History,
             InternalPage::Bookmarks,
+            InternalPage::Diagnostics,
         ] {
             assert_eq!(InternalPage::from_url(page.url()), Some(page));
             let tabs = Tabs::new(page.url());

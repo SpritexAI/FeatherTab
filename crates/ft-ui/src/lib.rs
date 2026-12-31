@@ -16,7 +16,7 @@ pub mod theme;
 pub use chrome::{Chrome, ChromeAction, ChromeData};
 pub use new_tab::{NewTab, NewTabAction, NewTabData};
 pub use screens::{
-    show_permission_prompt, BookmarksAction, BookmarksData, BookmarksPage, FindAction, FindBar,
-    HistoryAction, HistoryData, HistoryPage, PermissionAction, SettingsAction, SettingsData,
-    SettingsPage,
+    show_diagnostics, show_permission_prompt, BookmarksAction, BookmarksData, BookmarksPage,
+    DiagnosticsData, FindAction, FindBar, HistoryAction, HistoryData, HistoryPage,
+    PermissionAction, SettingsAction, SettingsData, SettingsPage,
 };
