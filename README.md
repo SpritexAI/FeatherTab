@@ -130,9 +130,9 @@ and version tags) and by the scripts in
 [`packaging/`](packaging/README.md):
 
 ```sh
-sudo apt install ./feathertab_0.1.1_amd64.deb   # Debian/Ubuntu/Mint
-chmod +x FeatherTab-0.1.1-x86_64.AppImage       # or the AppImage
-./FeatherTab-0.1.1-x86_64.AppImage
+sudo apt install ./feathertab_0.1.2_amd64.deb   # Debian/Ubuntu/Mint
+chmod +x FeatherTab-0.1.2-x86_64.AppImage       # or the AppImage
+./FeatherTab-0.1.2-x86_64.AppImage
 ```
 
 See [`packaging/README.md`](packaging/README.md) for details,

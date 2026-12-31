@@ -8,16 +8,16 @@ locally or by the `Packaging` GitHub Actions workflow
 (`.github/workflows/packaging.yml`, manual dispatch or a `v*`
 tag; the packages land as workflow artifacts with SHA-256 sums).
 
-Version: the workspace version in `Cargo.toml` (0.1.1).
+Version: the workspace version in `Cargo.toml` (0.1.2).
 
 ## Install
 
 ### .deb (recommended on Debian/Ubuntu/Mint)
 
-Download `feathertab_0.1.1_amd64.deb`, then:
+Download `feathertab_0.1.2_amd64.deb`, then:
 
 ```sh
-sudo apt install ./feathertab_0.1.1_amd64.deb
+sudo apt install ./feathertab_0.1.2_amd64.deb
 feathertab
 ```
 
@@ -34,11 +34,11 @@ Uninstall with `sudo apt remove feathertab`. Your profile
 
 ### AppImage
 
-Download `FeatherTab-0.1.1-x86_64.AppImage`, then:
+Download `FeatherTab-0.1.2-x86_64.AppImage`, then:
 
 ```sh
-chmod +x FeatherTab-0.1.1-x86_64.AppImage
-./FeatherTab-0.1.1-x86_64.AppImage
+chmod +x FeatherTab-0.1.2-x86_64.AppImage
+./FeatherTab-0.1.2-x86_64.AppImage
 ```
 
 No install step. Note the AppImage still uses the host's glibc
