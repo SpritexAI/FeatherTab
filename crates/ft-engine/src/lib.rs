@@ -25,7 +25,14 @@
 //! scalar byte loop at 1920×950) into a reused per-browser
 //! buffer, and [`Engine::take_frame`] hands the shell just the
 //! accumulated dirty sub-image for a partial texture upload.
-//! Frame rate is capped at 60 fps. Paints and CEF's own
+//! Frame production is paced by the shell: browsers are
+//! created with external begin frames enabled and the shell
+//! calls [`Engine::begin_frame`] once per presented frame
+//! (after forwarding input), so CEF produces frames on the
+//! shell's vsync cadence like Chrome's compositor instead of
+//! on its own 60 fps timer that drifts against vsync and
+//! alternates 8/25 ms presentation intervals — the residual
+//! scroll judder after perf rounds 1–2. Paints and CEF's own
 //! message-pump scheduling wake the shell immediately (see
 //! [`Engine::set_wake_callback`]) instead of waiting for a
 //! 16 ms poll, which added up to a frame of input latency.
@@ -35,7 +42,15 @@
 //! (`osr_texture_import`) is wgpu-only — it imports into a
 //! wgpu Vulkan device — and this shell renders with glow.
 //! Migrating the shell to eframe's wgpu backend is the
-//! documented next step, not silently claimed here.
+//! documented next step, not silently claimed here. Costed
+//! in perf round 3: eframe wgpu backend + `osr_texture_import`
+//! DMA-BUF import + egui texture registration per frame +
+//! fallback path + re-verifying every screen on wgpu; the
+//! manual glow alternative (EGLImage from DMA-BUF fd via
+//! `eglCreateImageKHR`/`glEGLImageTargetTexture2DOES`) needs
+//! raw EGL access eframe/glow does not expose, so it means
+//! owning the GL context/window ourselves. Either is a
+//! shell-architecture PR of its own, not a pacing tweak.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -118,6 +133,15 @@ pub struct EngineConfig {
     /// a TLS-intercepting proxy only — never a user default.** The
     /// binary only sets this from an explicit environment variable.
     pub ignore_certificate_errors: bool,
+    /// Pace CEF frame production from the shell via external
+    /// begin frames (see crate docs). The binary defaults this
+    /// on; the env override exists for A/B measurement.
+    pub external_begin_frame: bool,
+    /// Append `--no-zygote`. Test/measurement switch: zygote
+    /// PSS looked large on Mint (286+139 MB) but the zygote is
+    /// also what a future sandboxed build spawns renderers
+    /// from, so this is measured before it is ever a default.
+    pub no_zygote: bool,
 }
 
 /// One callback from one browser, drained by the shell each frame.
@@ -563,6 +587,7 @@ fn send(tx: &EventTx, browser: BrowserId, kind: EngineEventKind) {
 wrap_app! {
     struct EngineApp {
         ignore_certificate_errors: bool,
+        no_zygote: bool,
     }
 
     impl App {
@@ -592,6 +617,10 @@ wrap_app! {
                         None => command_line
                             .append_switch(Some(&CefString::from(*switch))),
                     }
+                }
+                if self.no_zygote {
+                    command_line
+                        .append_switch(Some(&CefString::from("no-zygote")));
                 }
                 if self.ignore_certificate_errors {
                     command_line.append_switch(Some(&CefString::from(
@@ -1108,6 +1137,7 @@ struct BrowserState {
 /// then [`Engine::create_browser`] per tab once the window
 /// exists.
 pub struct Engine {
+    external_begin_frame: bool,
     tx: EventTx,
     rx: mpsc::Receiver<EngineEvent>,
     states: HashMap<BrowserId, BrowserState>,
@@ -1148,7 +1178,7 @@ impl Engine {
 
         let args = cef::args::Args::new();
         let main_args = args.as_main_args();
-        let mut app = EngineApp::new(config.ignore_certificate_errors);
+        let mut app = EngineApp::new(config.ignore_certificate_errors, config.no_zygote);
         let initialized = initialize(
             Some(main_args),
             Some(&settings),
@@ -1161,6 +1191,7 @@ impl Engine {
 
         let (tx, rx) = mpsc::channel();
         Ok(Self {
+            external_begin_frame: config.external_begin_frame,
             tx,
             rx,
             states: HashMap::new(),
@@ -1199,7 +1230,10 @@ impl Engine {
                 force_frame: false,
             },
         );
-        let window_info = WindowInfo::default().set_as_windowless(parent as _);
+        let mut window_info = WindowInfo::default().set_as_windowless(parent as _);
+        if self.external_begin_frame {
+            window_info.external_begin_frame_enabled = 1;
+        }
         let mut client = EngineClient::new(id, self.tx.clone(), shared, hidden);
         let url = CefString::from(url);
         let settings = BrowserSettings {
@@ -1327,6 +1361,22 @@ impl Engine {
     /// Run pending CEF work on the shell thread. Call every frame.
     pub fn pump(&self) {
         do_message_loop_work();
+    }
+
+    /// Tell CEF to produce the next frame for tab `id` now.
+    /// With external begin frames enabled CEF produces no
+    /// frames on its own timer; the shell calls this once per
+    /// presented frame, after forwarding input, so scroll and
+    /// animation frames land on the shell's vsync cadence.
+    /// No-op when external begin frames are disabled.
+    pub fn begin_frame(&self, id: BrowserId) {
+        if self.external_begin_frame {
+            with_host(id, |host| host.send_external_begin_frame());
+        }
+    }
+
+    pub fn external_begin_frame(&self) -> bool {
+        self.external_begin_frame
     }
 
     /// Drain pending callback events.
