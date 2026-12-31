@@ -1470,7 +1470,7 @@ pub fn show_diagnostics(ui: &mut egui::Ui, rect: Rect, data: &DiagnosticsData<'_
                 "Paint rate (active tab)",
                 format!("{:.1} paints/s", data.paint_fps),
             );
-            line(ui, "Shell frame", format!("{:.2} ms", data.frame_ms));
+            line(ui, "Shell frame work", format!("{:.2} ms", data.frame_ms));
             line(ui, "Paint upload", format!("{:.2} ms", data.upload_ms));
             line(
                 ui,

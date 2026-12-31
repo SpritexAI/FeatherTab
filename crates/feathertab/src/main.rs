@@ -1272,6 +1272,35 @@ impl Shell {
         }
     }
 
+    /// Record this update's work duration for diagnostics.
+    /// Called on every `ui` return path; `last_frame_at` is
+    /// stamped near the top of the update.
+    fn note_frame_work(&mut self) {
+        if let Some(at) = self.last_frame_at {
+            let ms = at.elapsed().as_secs_f32() * 1000.0;
+            if ms < 1000.0 {
+                self.frame_ms = if self.frame_ms == 0.0 {
+                    ms
+                } else {
+                    self.frame_ms * 0.9 + ms * 0.1
+                };
+            }
+        }
+    }
+
+    /// Drop paint-upload timestamps older than a second, so
+    /// the diagnostics paint rate decays to 0 when painting
+    /// stops instead of freezing at the last nonzero value.
+    fn prune_paint_uploads(&mut self) {
+        while self
+            .paint_uploads
+            .front()
+            .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(1))
+        {
+            self.paint_uploads.pop_front();
+        }
+    }
+
     fn upload_frame(&mut self, ctx: &egui::Context) {
         let started = std::time::Instant::now();
         let Some(frame) = self.engine.take_frame(self.active_browser()) else {
@@ -1280,13 +1309,7 @@ impl Shell {
         self.last_paint = (frame.paint_count, frame.non_white_pixels);
         self.last_paint_at = Some(std::time::Instant::now());
         self.paint_uploads.push_back(std::time::Instant::now());
-        while self
-            .paint_uploads
-            .front()
-            .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(1))
-        {
-            self.paint_uploads.pop_front();
-        }
+        self.prune_paint_uploads();
         // Alpha is forced opaque in the engine, so premultiplied
         // == unmultiplied here; the unmultiplied constructor
         // runs per-pixel premultiply math (~ms at 1080p).
@@ -1726,16 +1749,10 @@ impl eframe::App for Shell {
         } else {
             250
         }));
-        if let Some(at) = self.last_frame_at {
-            let ms = at.elapsed().as_secs_f32() * 1000.0;
-            if ms < 1000.0 {
-                self.frame_ms = if self.frame_ms == 0.0 {
-                    ms
-                } else {
-                    self.frame_ms * 0.9 + ms * 0.1
-                };
-            }
-        }
+        // Frame *work* time is measured at the end of this
+        // update (see `note_frame_work` calls on the return
+        // paths); the interval between updates would mostly
+        // measure the repaint timer, not rendering cost.
         self.last_frame_at = Some(std::time::Instant::now());
 
         if self.frames == 0 {
@@ -1812,6 +1829,7 @@ impl eframe::App for Shell {
                 };
                 let actions = self.new_tab.show(ui, rect, active_id, &data);
                 self.run_new_tab_actions(&ctx, actions);
+                self.note_frame_work();
                 return;
             }
             Some(InternalPage::Settings) => {
@@ -1825,6 +1843,7 @@ impl eframe::App for Shell {
                 };
                 let actions = self.settings_page.show(ui, rect, &data);
                 self.run_settings_actions(&ctx, actions);
+                self.note_frame_work();
                 return;
             }
             Some(InternalPage::History) => {
@@ -1836,6 +1855,7 @@ impl eframe::App for Shell {
                 };
                 let actions = self.history_page.show(ui, rect, &data);
                 self.run_history_actions(&ctx, actions);
+                self.note_frame_work();
                 return;
             }
             Some(InternalPage::Bookmarks) => {
@@ -1845,9 +1865,11 @@ impl eframe::App for Shell {
                 };
                 let actions = self.bookmarks_page.show(ui, rect, &data);
                 self.run_bookmarks_actions(&ctx, actions);
+                self.note_frame_work();
                 return;
             }
             Some(InternalPage::Diagnostics) => {
+                self.prune_paint_uploads();
                 let data = DiagnosticsData {
                     palette: self.palette,
                     version: VERSION,
@@ -1864,6 +1886,7 @@ impl eframe::App for Shell {
                     processes: &self.processes,
                 };
                 show_diagnostics(ui, rect, &data);
+                self.note_frame_work();
                 return;
             }
             None => {}
@@ -1903,6 +1926,7 @@ impl eframe::App for Shell {
             let actions = self.find_bar.show(ui, rect, self.palette);
             self.run_find_actions(actions);
         }
+        self.note_frame_work();
     }
 }
 
